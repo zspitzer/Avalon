@@ -1,4 +1,7 @@
 set(LLAMA_WIN_APP_MANIFEST "${CMAKE_CURRENT_LIST_DIR}/../common/win-app.manifest")
+# the linker embeds the manifest resource through mt.exe, which ships with full
+# Visual Studio, not with BuildTools; boxes without mt.exe set this OFF
+option(LLAMA_WIN_APP_MANIFEST_EMBED "llama-win-app: embed the Windows application manifest" ON)
 
 if(WIN32)
     if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
@@ -7,7 +10,7 @@ if(WIN32)
         set(LLAMA_WIN_APP_MSVC_ABI FALSE)
     endif()
 
-    if(NOT LLAMA_WIN_APP_MSVC_ABI)
+    if(LLAMA_WIN_APP_MANIFEST_EMBED AND NOT LLAMA_WIN_APP_MSVC_ABI)
         if(CMAKE_VERSION VERSION_LESS 3.21)
             message(FATAL_ERROR "CMake 3.21 or newer is required to build for Windows with the GNU ABI")
         endif()
@@ -20,6 +23,9 @@ endif()
 
 function(llama_add_app_manifest target)
     if(NOT WIN32)
+        return()
+    endif()
+    if(NOT LLAMA_WIN_APP_MANIFEST_EMBED)
         return()
     endif()
     get_target_property(_aliased ${target} ALIASED_TARGET)
