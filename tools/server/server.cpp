@@ -118,6 +118,15 @@ int llama_server(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
+    // The ggml-cuda backend logs through ggml's own ggml_log_set callback, which is separate from
+    // the common logger the -lv threshold gates. Without this bridge the backend's GGML_LOG_INFO
+    // lines - the MoE fill / timeline / plan-prof / hosted-stats diagnostics and the [moe-cache]
+    // arena registration - never reach the server's stdout, so a folded round's server.log carries
+    // only slot / srv / cmn lines. common_log_default_callback has the ggml_log_callback signature
+    // and forwards into common_log_main(), which -lv then routes. The backend's own verbosity is
+    // not consulted here; the common logger's threshold is the single gate.
+    ggml_log_set(common_log_default_callback, nullptr);
+
     const int result = llama_server(params, argc, argv, child);
     common_log_flush(common_log_main());
     return result;
