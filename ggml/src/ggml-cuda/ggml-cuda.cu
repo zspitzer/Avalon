@@ -1,3 +1,11 @@
+// before everything: the Win32 headers define min/max as macros unless told not to, and this tree
+// uses std::min over them in dozens of places (hip-runtime.h:151 is the first to break)
+#if defined(_WIN32)
+#  define WIN32_LEAN_AND_MEAN
+#  define NOMINMAX
+#  include <windows.h>
+#endif
+
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -451,7 +459,48 @@ __attribute__((constructor)) static void ggml_cuda_set_module_loading() {
 }
 #endif
 
+// The ROCm runtime this process is actually running on, and the DLLs it bound to. The compile-time
+// HIP_VERSION says only what the headers were; the dlls resolve through PATH, and our builds pair a
+// compile-time SDK with whatever BLAS dir the launcher prepends, so "which one loaded" is the
+// question a slow or misbehaving kernel actually asks. Printed before the device count so a failed
+// init still names the dll.
+static void ggml_hip_runtime_report(void) {
+#if defined(GGML_USE_HIP)
+    int rt = 0;
+    if (hipRuntimeGetVersion(&rt) == hipSuccess) {
+        GGML_LOG_INFO("%s: HIP runtime %d.%d.%d (the loaded dll), compiled against %d.%d.%d\n", __func__,
+                      rt / 10000000, (rt / 100000) % 100, (rt / 100) % 100,
+                      HIP_VERSION_MAJOR, HIP_VERSION_MINOR, HIP_VERSION_PATCH);
+        // a dll on PATH can be a different SDK from the headers, and nothing else says so: the
+        // loader resolves amdhip64_7.dll out of SYSTEM32 ahead of the one the build linked against.
+        // The four lines above are INFO (invisible at the default -lv 3); the mismatch is not a note.
+        if (rt != HIP_VERSION) {
+            GGML_LOG_WARN("%s: the loaded HIP runtime is %d.%d.%d, the build's headers are %d.%d.%d\n", __func__,
+                          rt / 10000000, (rt / 100000) % 100, (rt / 100) % 100,
+                          HIP_VERSION_MAJOR, HIP_VERSION_MINOR, HIP_VERSION_PATCH);
+        }
+    } else {
+        GGML_LOG_WARN("%s: hipRuntimeGetVersion failed\n", __func__);
+    }
+#ifdef _WIN32
+    // a dll not loaded yet reads null: say so rather than name the one on disk instead of in memory
+    for (const char * name : {"amdhip64_7.dll", "rocblas.dll", "libhipblaslt.dll"}) {
+        const HMODULE m = GetModuleHandleA(name);
+        if (m == nullptr) {
+            GGML_LOG_INFO("%s: %s not loaded\n", __func__, name);
+            continue;
+        }
+        char path[MAX_PATH] = {0};
+        GetModuleFileNameA(m, path, MAX_PATH);
+        GGML_LOG_INFO("%s: %s -> %s\n", __func__, name, path);
+    }
+#endif
+#endif
+}
+
+
 static ggml_cuda_device_info ggml_cuda_init() {
+    ggml_hip_runtime_report();
     ggml_cuda_device_info info = {};
 
     cudaError_t err = cudaGetDeviceCount(&info.physical_device_count);
