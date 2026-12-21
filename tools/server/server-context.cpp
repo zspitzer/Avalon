@@ -366,6 +366,16 @@ struct server_slot {
             return false;
         }
 
+        // low commit: the save is a multi-GiB copy the CRT keeps committed, so it is skipped rather than
+        // pushing the ledger into the ceiling (the shape of upstream #32811)
+        common_host_commit hc;
+        if (common_host_commit_get(hc) && hc.system_limit > hc.system_used &&
+                hc.system_limit - hc.system_used < ((size_t) 8 << 30)) {
+            SRV_WRN(" - commit headroom %.0f MiB, not saving the prompt\n",
+                    (double) (hc.system_limit - hc.system_used) / (1024.0 * 1024.0));
+            return false;
+        }
+
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
@@ -1276,6 +1286,18 @@ private:
         checkpoint_spare_refill(ckpt_pending_slot);
     }
 
+    // the capture is dropped without the copy: for error paths that cannot afford another allocation
+    void checkpoint_drop() {
+        if (!ckpt_pending) {
+            return;
+        }
+        common_prompt_checkpoint * cur = ckpt_pending;
+        ckpt_pending = nullptr;
+        for (auto & slot : slots) {
+            slot.prompt.checkpoints.remove_if([cur](const common_prompt_checkpoint & c) { return &c == cur; });
+        }
+    }
+
     // context checkpoints inside a prompt batch (llama_set_seq_snapshots): the batch is no longer ended where a
     // checkpoint is due, so that its ubatches stay in one decode (they overlap in a pipeline over several GPUs); the
     // state there is captured by the decode and the checkpoint created after it. LLAMA_SERVER_SNAPSHOTS=0: the batch
@@ -1759,6 +1781,11 @@ private:
                     metrics_on_prediction(slot);
                 }
                 // the next checkpoint's buffer, once an answer is done: with one slot nothing is generated then
+                // a cancelled prefill leaves its capture pending: the next request would copy from a buffer
+                // that already holds a newer prompt's state
+                if (ckpt_pending && ckpt_pending_slot == slot.id) {
+                    checkpoint_drop();
+                }
                 ckpt_spare.prepare();
             };
 
@@ -3850,7 +3877,7 @@ private:
                 }
             } catch (const std::exception & e) {
                 SRV_ERR("decode() failed: %s\n", e.what());
-                checkpoint_finish();
+                checkpoint_drop();
                 abort_all_slots("decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
@@ -3861,7 +3888,7 @@ private:
                 checkpoint_finish();   // after the tokens of this decode are sent
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
-                checkpoint_finish();
+                checkpoint_drop();
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }

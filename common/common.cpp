@@ -2599,6 +2599,11 @@ void common_checkpoint_spare::recycle(std::vector<uint8_t> & data) {
         buf.swap(data);
         return;
     }
+    // a large buffer is freed here: after an abort the commit has to be back before the next prompt's reserve
+    if (data.capacity() >= sync_free_bytes) {
+        std::vector<uint8_t>().swap(data);
+        return;
+    }
     // not kept: freed by a thread, not by the caller's (the server's, between two requests: 11 ms per 112.6 MiB state)
     std::thread([gone = std::move(data)]() mutable { std::vector<uint8_t>().swap(gone); }).detach();
 }

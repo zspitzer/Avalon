@@ -1345,6 +1345,7 @@ struct common_checkpoint_spare {
 
 private:
     static constexpr size_t floor_bytes = (size_t) 16 << 20;   // small states: nothing to gain
+    static constexpr size_t sync_free_bytes = (size_t) 64 << 20; // freed here, not by a thread: an abort must give the commit back
     std::mutex mu;
     std::vector<uint8_t> buf;
     std::thread worker;
