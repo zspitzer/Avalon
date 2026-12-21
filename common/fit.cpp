@@ -1180,6 +1180,14 @@ void common_memory_report_print(const struct llama_memory_report & report) {
             mib("disk", "file", "dense_weights") + mib("disk", "file", "expert_weights"),
             mib("disk", "file", "dense_weights"),
             mib("disk", "file", "expert_weights"));
+    common_host_commit hc;
+    if (common_host_commit_get(hc)) {
+        host_line += string_format(" | proc commit %.0f MiB (peak %.0f) | sys commit %.0f / %.0f MiB (%.0f MiB free)",
+                (double) hc.process_used / MiB, (double) hc.process_peak / MiB,
+                (double) hc.system_used / MiB, (double) hc.system_limit / MiB,
+                (double) (hc.system_limit - hc.system_used) / MiB);
+    }
+
     LOG_INF("%s\n", host_line.c_str());
 
     // the GPUs of the report: the model's devices, then the cache's own devices (a device the model does not use)

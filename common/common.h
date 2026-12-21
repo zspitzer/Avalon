@@ -1094,6 +1094,17 @@ enum common_context_seq_rm_type {
 // note: clears the memory of the context
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx);
 
+
+// commit charge of this process and the system's commit limit (RAM + page file)
+// Windows only: elsewhere, and on failure, the fields stay 0
+struct common_host_commit {
+    size_t process_used = 0; // PrivateUsage: this process's share of the commit budget
+    size_t process_peak = 0; // PeakPagefileUsage
+    size_t system_used  = 0; // committed on the box
+    size_t system_limit = 0; // commit limit
+};
+
+bool common_host_commit_get(common_host_commit & out);
 struct common_memory {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;

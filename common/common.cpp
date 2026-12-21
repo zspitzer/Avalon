@@ -47,6 +47,7 @@
 #endif
 #include <locale>
 #include <windows.h>
+#include <psapi.h>
 #include <string.h>
 #include <fcntl.h>
 #include <io.h>
@@ -517,6 +518,29 @@ std::string common_params_get_system_info(const common_params & params) {
 #endif
 
     return os.str();
+}
+
+bool common_host_commit_get(common_host_commit & out) {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX pmc = {};
+    MEMORYSTATUSEX             ms  = {};
+    pmc.cb                         = (DWORD) sizeof(pmc);
+    ms.dwLength                    = (DWORD) sizeof(ms);
+
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *) &pmc, sizeof(pmc)) ||
+            !GlobalMemoryStatusEx(&ms)) {
+        return false;
+    }
+
+    out.process_used = pmc.PrivateUsage;
+    out.process_peak = pmc.PeakPagefileUsage;
+    out.system_used  = ms.ullTotalPageFile - ms.ullAvailPageFile;
+    out.system_limit = ms.ullTotalPageFile;
+    return true;
+#else
+    (void) out;
+    return false;
+#endif
 }
 
 //

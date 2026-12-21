@@ -1755,6 +1755,18 @@ std::string server_task_result_metrics::to_metrics() {
         add_avalon(ss, seen, "gauge", "host_memory_available_bytes",
                 "Host RAM available to the process (MemAvailable or the cgroup limit)", "", (double) report.host_available);
 
+        common_host_commit hc;
+        if (common_host_commit_get(hc)) {
+            add_avalon(ss, seen, "gauge", "process_commit_bytes",
+                    "Commit charge of the server process", "", (double) hc.process_used);
+            add_avalon(ss, seen, "gauge", "process_commit_peak_bytes",
+                    "Peak commit charge of the server process", "", (double) hc.process_peak);
+            add_avalon(ss, seen, "gauge", "system_commit_bytes",
+                    "System commit in use (RAM + page file)", "{state=\"used\"}", (double) hc.system_used);
+            add_avalon(ss, seen, "gauge", "system_commit_bytes",
+                    "System commit limit (RAM + page file)", "{state=\"limit\"}", (double) hc.system_limit);
+        }
+
         const double n_prompt_all = (double) metrics.n_prompt_cached + (double) metrics.prompt.count;
         add_avalon(ss, seen, "gauge", "prompt_cache_hit_ratio",
                 "Prompt tokens reused from the cache, over all prompt tokens", "",
@@ -3654,8 +3666,13 @@ void server_prompt_cache::update() {
         }
     }
 
-    SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
-            states.size(), size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
+    size_t largest = 0;
+    for (const auto & state : states) {
+        largest = std::max(largest, state.size());
+    }
+
+    SRV_INF(" - cache state: %zu prompts, %.3f MiB (largest %.3f MiB, limits: %.3f MiB, %zu tokens, %zu est)\n",
+            states.size(), size() / (1024.0 * 1024.0), largest / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
 
     for (const auto & state : states) {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",

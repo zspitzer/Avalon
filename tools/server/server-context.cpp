@@ -377,8 +377,13 @@ struct server_slot {
             cur_size += ckpt.size();
         }
 
-        SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
+        SRV_INF(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
+
+        if (cur_size >= (size_t) 512 << 20) {
+            SRV_WRN(" - large prompt state: %.3f MiB for %d tokens (draft: %.3f MiB)\n",
+                    cur_size / (1024.0 * 1024.0), (int) prompt.tokens.size(), cur_size_dft / (1024.0 * 1024.0));
+        }
 
         // --cache-media-throwaway: a prompt containing media is throwaway until the same media prefix has been seen
         // often enough. It is cached, so the next turn hits, but it is evicted before anything else and never reaches

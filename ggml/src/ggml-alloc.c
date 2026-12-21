@@ -1486,12 +1486,14 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
-            {   // DIAGNOSTIC GGML_ALLOC_GEN_LOG=1: every reallocation (the kept plans of this allocator are lost)
+            {   // DIAGNOSTIC: GGML_ALLOC_GEN_LOG=1 logs every reallocation; otherwise only the large ones (>= 256 MiB)
                 static int gen_log = -1;
                 if (gen_log < 0) gen_log = getenv("GGML_ALLOC_GEN_LOG") != NULL;
-                if (gen_log) {
+                const size_t cur_buf_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
+                const size_t big_size = (size_t) 256 << 20;
+                if (gen_log || new_size >= big_size || cur_buf_size >= big_size) {
                     GGML_LOG_INFO("alloc gen: %p buffer %d (%s) reallocated, %.2f -> %.2f MiB%s, generation %llu\n", (void *) galloc, i,
-                            ggml_backend_buft_name(galloc->bufts[i]), (galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0) / 1048576.0,
+                            ggml_backend_buft_name(galloc->bufts[i]), cur_buf_size / 1048576.0,
                             new_size / 1048576.0, shrinking ? " (shrink)" : "", (unsigned long long) galloc->generation + 1);
                 }
             }
