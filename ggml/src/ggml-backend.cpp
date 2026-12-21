@@ -6,8 +6,9 @@
 #   define NOMINMAX
 #endif
 #include <windows.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
 #endif
-
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
@@ -43,6 +44,94 @@ void ggml_moe_cache_unregister(const void * owner) {
 #endif
 
 
+#ifdef _WIN32
+// Debug-only: name the allocator of huge backend buffers (threshold: AVALON_BIG_ALLOC_MB, default 1500).
+static void ggml_backend_log_big_alloc(size_t size, const char * buft_name, const void * buft_ptr) {
+    static volatile LONG init_done = 0;
+    static CRITICAL_SECTION cs;
+    if (InterlockedCompareExchange(&init_done, 1, 0) == 0) {
+        InitializeCriticalSection(&cs);
+        SymInitialize(GetCurrentProcess(), NULL, TRUE);
+    }
+    EnterCriticalSection(&cs);
+    void * stack[24];
+    USHORT frames = CaptureStackBackTrace(1, 24, stack, NULL);
+    unsigned long long key = 0;
+    for (USHORT i = 1; i < frames && i < 6; ++i) {
+        key = key * 1099511628211ull ^ (unsigned long long) stack[i];
+    }
+    static unsigned long long keys[256];
+    static int counts[256];
+    int slot = -1;
+    for (int i = 0; i < 256; ++i) {
+        if (counts[i] > 0 && keys[i] == key) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < 256; ++i) {
+            if (counts[i] == 0) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    int n = 1;
+    if (slot >= 0) {
+        keys[slot] = key;
+        n = ++counts[slot];
+    }
+    if (n == 1 || n % 32 == 0) {
+        char safe[64];
+        int si = 0, bad = 0;
+        if (buft_name) {
+            for (const unsigned char * p = (const unsigned char *) buft_name; *p && si < 63; ++p) {
+                const unsigned char c = *p;
+                if (c >= 0x20 && c < 0x7f) {
+                    safe[si++] = (char) c;
+                } else {
+                    safe[si++] = '.';
+                    bad = 1;
+                }
+            }
+        }
+        safe[si] = '\0';
+        fprintf(stderr, "\n=== GGML BACKEND BIG ALLOC #%d: %.2f MiB (buft=%s buft_ptr=%p) ===\n", n, size / 1048576.0, buft_name ? safe : "?", buft_ptr);
+        if (bad) {
+            fprintf(stderr, "  buft name raw:");
+            for (const unsigned char * p = (const unsigned char *) buft_name; *p && (p - (const unsigned char *) buft_name) < 24; ++p) {
+                fprintf(stderr, " %02x", *p);
+            }
+            fprintf(stderr, "\n");
+        }
+        char buf[sizeof(SYMBOL_INFO) + 256];
+        memset(buf, 0, sizeof(buf));
+        SYMBOL_INFO * sym = (SYMBOL_INFO *) buf;
+        sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+        sym->MaxNameLen = 255;
+        for (USHORT i = 0; i < frames; ++i) {
+            DWORD64 disp = 0;
+            if (SymFromAddr(GetCurrentProcess(), (DWORD64) stack[i], &disp, sym)) {
+                fprintf(stderr, "  [%02d] %s + 0x%llx\n", i, sym->Name, (unsigned long long) disp);
+            } else {
+                fprintf(stderr, "  [%02d] 0x%p\n", i, stack[i]);
+            }
+        }
+        fflush(stderr);
+    }
+    LeaveCriticalSection(&cs);
+}
+
+static void ggml_backend_log_big_alloc_maybe(size_t size, const char * buft_name, const void * buft_ptr) {
+    const char * s = getenv("AVALON_BIG_ALLOC_MB");
+    const size_t threshold = (s ? (size_t) atoll(s) : (size_t) 1500) << 20;
+    if (size >= threshold) {
+        ggml_backend_log_big_alloc(size, buft_name, buft_ptr);
+    }
+}
+#endif
+
 // backend buffer type
 
 const char * ggml_backend_buft_name(ggml_backend_buffer_type_t buft) {
@@ -56,6 +145,9 @@ ggml_backend_buffer_t ggml_backend_buft_alloc_buffer(ggml_backend_buffer_type_t 
         // return a dummy buffer for zero-sized allocations
         return ggml_backend_buffer_init(buft, {}, NULL, 0);
     }
+#ifdef _WIN32
+    ggml_backend_log_big_alloc_maybe(size, ggml_backend_buft_name(buft), (const void *) buft);
+#endif
     return buft->iface.alloc_buffer(buft, size);
 }
 

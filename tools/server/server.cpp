@@ -22,6 +22,72 @@
 #include <windows.h>
 #endif
 
+#if defined(_WIN32)
+// Debug-only: name the allocator of huge C++ heap blocks. Ordinary allocations take the plain
+// malloc path; only >= 1.5 GiB walks a stack and resolves it through the build's own PDB.
+#include <dbghelp.h>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <new>
+#pragma comment(lib, "dbghelp.lib")
+
+static size_t big_alloc_bytes() {
+    static const size_t v = [] {
+        const char * s = getenv("AVALON_BIG_ALLOC_MB");
+        return s ? (size_t) atoll(s) << 20 : (size_t) 1500 << 20;
+    }();
+    return v;
+}
+
+static void log_big_alloc(size_t sz, void * ptr) {
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    static bool sym_init = false;
+    if (!sym_init) { SymInitialize(GetCurrentProcess(), NULL, TRUE); sym_init = true; }
+    void * stack[24];
+    USHORT frames = CaptureStackBackTrace(2, 24, stack, NULL);
+    static std::map<uint64_t, int> seen;
+    uint64_t key = 0;
+    for (USHORT i = 1; i < frames && i < 6; ++i) {
+        key = key * 1099511628211ull ^ (uint64_t) stack[i];
+    }
+    const int n = ++seen[key];
+    if (n != 1 && n % 32 != 0) {
+        fprintf(stderr, "=== BIG ALLOC repeat #%d: %.2f MiB (same stack) ===\n", n, sz / 1048576.0);
+        fflush(stderr);
+        return;
+    }
+    fprintf(stderr, "\n=== BIG ALLOC #%d: %.2f MiB (ptr=%p) ===\n", n, sz / 1048576.0, ptr);
+    char buf[sizeof(SYMBOL_INFO) + 256] = {};
+    auto * sym = reinterpret_cast<SYMBOL_INFO *>(buf);
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 255;
+    for (USHORT i = 0; i < frames; ++i) {
+        DWORD64 disp = 0;
+        if (SymFromAddr(GetCurrentProcess(), (DWORD64) stack[i], &disp, sym)) {
+            fprintf(stderr, "  [%02d] %s + 0x%llx (0x%p)\n", i, sym->Name, (unsigned long long) disp, stack[i]);
+        } else {
+            fprintf(stderr, "  [%02d] 0x%p\n", i, stack[i]);
+        }
+    }
+    fflush(stderr);
+}
+
+void * operator new(size_t sz) {
+    void * p = std::malloc(sz ? sz : 1);
+    if (!p) throw std::bad_alloc();
+    if (sz >= big_alloc_bytes()) log_big_alloc(sz, p);
+    return p;
+}
+void * operator new[](size_t sz) { return operator new(sz); }
+void operator delete(void * p) noexcept { std::free(p); }
+void operator delete[](void * p) noexcept { std::free(p); }
+void operator delete(void * p, size_t) noexcept { std::free(p); }
+void operator delete[](void * p, size_t) noexcept { std::free(p); }
+#endif
+
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 

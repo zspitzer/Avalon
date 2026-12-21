@@ -329,6 +329,80 @@ void ggml_log_callback_default(enum ggml_log_level level, const char * text, voi
 #endif
 
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <dbghelp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#pragma comment(lib, "dbghelp.lib")
+
+// Debug-only: name the allocator of huge host blocks (threshold: AVALON_BIG_ALLOC_MB, default 1500).
+// First occurrence of a stack prints fully, repeats print one line, every 32nd prints again.
+static void ggml_log_big_alloc(size_t size) {
+    static volatile LONG init_done = 0;
+    static CRITICAL_SECTION cs;
+    if (InterlockedCompareExchange(&init_done, 1, 0) == 0) {
+        InitializeCriticalSection(&cs);
+        SymInitialize(GetCurrentProcess(), NULL, TRUE);
+    }
+    EnterCriticalSection(&cs);
+    void * stack[24];
+    USHORT frames = CaptureStackBackTrace(1, 24, stack, NULL);
+    unsigned long long key = 0;
+    for (USHORT i = 1; i < frames && i < 6; ++i) {
+        key = key * 1099511628211ull ^ (unsigned long long) stack[i];
+    }
+    static unsigned long long keys[256];
+    static int counts[256];
+    int slot = -1;
+    for (int i = 0; i < 256; ++i) {
+        if (counts[i] > 0 && keys[i] == key) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < 256; ++i) {
+            if (counts[i] == 0) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    int n = 1;
+    if (slot >= 0) {
+        keys[slot] = key;
+        n = ++counts[slot];
+    }
+    if (n == 1 || n % 32 == 0) {
+        fprintf(stderr, "\n=== GGML BIG ALLOC #%d: %.2f MiB ===\n", n, size / 1048576.0);
+        char buf[sizeof(SYMBOL_INFO) + 256];
+        memset(buf, 0, sizeof(buf));
+        SYMBOL_INFO * sym = (SYMBOL_INFO *) buf;
+        sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+        sym->MaxNameLen = 255;
+        for (USHORT i = 0; i < frames; ++i) {
+            DWORD64 disp = 0;
+            if (SymFromAddr(GetCurrentProcess(), (DWORD64) stack[i], &disp, sym)) {
+                fprintf(stderr, "  [%02d] %s + 0x%llx\n", i, sym->Name, (unsigned long long) disp);
+            } else {
+                fprintf(stderr, "  [%02d] 0x%p\n", i, stack[i]);
+            }
+        }
+        fflush(stderr);
+    }
+    LeaveCriticalSection(&cs);
+}
+
+static void ggml_log_big_alloc_maybe(size_t size) {
+    const char * s = getenv("AVALON_BIG_ALLOC_MB");
+    const size_t threshold = (s ? (size_t) atoll(s) : (size_t) 1500) << 20;
+    if (size >= threshold) {
+        ggml_log_big_alloc(size);
+    }
+}
+#endif
+
 void * ggml_aligned_malloc(size_t size) {
 #if defined(__s390x__)
     const int alignment = 256;
@@ -337,6 +411,9 @@ void * ggml_aligned_malloc(size_t size) {
 #endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
+#if defined(_WIN32)
+    ggml_log_big_alloc_maybe(size);
+#endif
     return _aligned_malloc(size, alignment);
 #else
     if (size == 0) {
@@ -1690,7 +1767,18 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         /*.objects_end        =*/ NULL,
     };
 
-    GGML_ASSERT(ctx->mem_buffer != NULL);
+    if (ctx->mem_buffer == NULL) {
+#if defined(_WIN32)
+        MEMORYSTATUSEX ms = { /*.dwLength =*/ sizeof(ms) };
+        GlobalMemoryStatusEx(&ms);
+        GGML_ABORT("%s: failed to allocate %zu bytes (%.1f MiB) - commit %.1f of %.1f GiB in use",
+                __func__, mem_size, mem_size / 1048576.0,
+                (double) (ms.ullTotalPageFile - ms.ullAvailPageFile) / 1073741824.0,
+                (double) ms.ullTotalPageFile / 1073741824.0);
+#else
+        GGML_ABORT("%s: failed to allocate %zu bytes (%.1f MiB)", __func__, mem_size, mem_size / 1048576.0);
+#endif
+    }
 
     GGML_ASSERT_ALIGNED(ctx->mem_buffer);
 

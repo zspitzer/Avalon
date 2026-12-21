@@ -5056,7 +5056,9 @@ size_t llama_context::state_seq_capture(llama_seq_id seq_id, llama_state_seq_fla
             synchronize();
         }
         capture_buf.reset();
-        capture_buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size + size / 16));
+        const size_t n_capture_buf = size + size / 16;
+        capture_buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), n_capture_buf));
+        LLAMA_LOG_WARN("%s: capture buffer (re)allocated: %.2f MiB (pinned: %s)\n", __func__, n_capture_buf / 1048576.0, buft ? "yes" : "no");
         if (!capture_buf) {
             return 0;
         }

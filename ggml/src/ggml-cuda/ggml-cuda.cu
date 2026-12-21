@@ -1564,9 +1564,12 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 // cannot lend, the normal allocation is used.
 struct ggml_backend_cuda_borrowed_buffer_type_context {
     int device;
+    // name before the rest: ggml_backend_cuda_buffer_type_get_name casts this context to
+    // ggml_backend_cuda_buffer_type_context ({ int device; std::string name; }), reading the backend
+    // pointer as the string's data otherwise (garbage names in logs)
+    std::string name;
     void * session;
     ggml_backend_t backend;
-    std::string name;
 };
 
 static size_t ggml_backend_cuda_borrowed_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
@@ -1635,7 +1638,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_borrowed_buffer_type(
         /* .iface   = */ iface,
         /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
         /* .context = */ new ggml_backend_cuda_borrowed_buffer_type_context{
-            device, session, backend, GGML_CUDA_NAME + std::to_string(device)},
+            device, GGML_CUDA_NAME + std::to_string(device), session, backend},
     };
     types.push_back(type);
     return type;
