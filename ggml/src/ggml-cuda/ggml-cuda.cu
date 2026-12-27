@@ -9542,7 +9542,7 @@ return -1;
     const bool cached = host(gate) && host(up) && host(down);
     if (((host(gate) || host(up) || host(down)) && !cached) || host(sg) || host(su) || host(sd) || host(sr) || host(router) ||
             gate->type != up->type || !ggml_cuda_moe4_supported(gate->type, down->type) ||
-            sg->type != GGML_TYPE_Q8_0 || su->type != GGML_TYPE_Q8_0 || sd->type != GGML_TYPE_Q8_0 || sr->type != GGML_TYPE_F32 ||
+            !ggml_cuda_moe4_shared_supported(sg->type, sd->type) || sg->type != su->type || sr->type != GGML_TYPE_F32 ||
             !rows_ok(gate, 2048, 512, 256) || !rows_ok(up, 2048, 512, 256) || !rows_ok(down, 512, 2048, 256) ||
             !rows_ok(sg, 2048, 512, 1) || !rows_ok(su, 2048, 512, 1) || !rows_ok(sd, 512, 2048, 1) || ggml_nelements(sr) != 2048 ||
             out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || out->ne[0] != 2048 || out->ne[1] != T) {
@@ -9554,6 +9554,7 @@ return -1;
     a.gate = gate->data; a.up = up->data; a.gu_type = gate->type; a.gate_nb2 = gate->nb[2]; a.up_nb2 = up->nb[2];
     a.down = down->data; a.down_type = down->type; a.down_nb2 = down->nb[2];
     a.sgate = sg->data; a.sup = su->data; a.sdown = sd->data;
+    a.sg_type = sg->type; a.su_type = su->type; a.sd_type = sd->type;
     a.out = (float *) out->data; a.T = (int) T;
     if (cached && !ggml_cuda_moe4_cache_args(ctx, gate, up, down, (int) T, a)) {
         return -1;

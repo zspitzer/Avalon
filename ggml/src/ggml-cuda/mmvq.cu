@@ -4893,12 +4893,11 @@ static __global__ void __launch_bounds__(128) k_moe4_input(const float * __restr
 template <ggml_type type, bool preload = false>
 static __device__ __forceinline__ void moe4_project(const char * gate, const char * up, const int row, const int local_row,
         const int lane, const uint32_t mask, const block_q8_1 * __restrict__ xq, float * act);
-
-// GGML_CUDA_MOE4_SHARED_PLAN (default 1; 0: in the gate's launch as before): the shared expert's gate and up (Q8_0, preloaded)
+// GGML_CUDA_MOE4_SHARED_PLAN (default 1; 0: in the gate's launch as before): the shared expert's gate and up (Q8_0 / Q5_K, preloaded)
 // by 16 more blocks of the plan's launch, one 32-row chunk each, for every token, while its block 0 runs the top-k and, with
 // the cache, waits for the host's plan; the routed experts' gate then has 8 slots a token, not 9. As Basalt (MIT, Jesus Gulfo:
 // the shared expert on a side branch beside the routing), without a stream: no fork, no join, no queue more under HIP
-template <bool plain, bool shared = false>
+template <bool plain, bool shared = false, ggml_type stype = GGML_TYPE_Q8_0>
 static __global__ void __launch_bounds__(256) k_moe4_plan(const float * __restrict__ logits, int32_t * __restrict__ ids,
         float * __restrict__ routing, uint32_t * __restrict__ masks, const int T, uint64_t * __restrict__ addr,
         const moe4_plan_args pa, const block_q8_1 * __restrict__ xq, const char * __restrict__ sgate, const char * __restrict__ sup,
@@ -4910,7 +4909,7 @@ static __global__ void __launch_bounds__(256) k_moe4_plan(const float * __restri
             __shared__ float act[8*32];
             const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
             for (int j = wave; j < 32; j += 8) {
-                moe4_project<GGML_TYPE_Q8_0, true>(sgate, sup, 32*chunk + j, j, lane, mask, xq, act);
+                moe4_project<stype, true>(sgate, sup, 32*chunk + j, j, lane, mask, xq, act);
             }
             __syncthreads();
             const int t = threadIdx.x / 32;
@@ -4923,9 +4922,10 @@ static __global__ void __launch_bounds__(256) k_moe4_plan(const float * __restri
     moe4_plan_body<plain>(logits, ids, routing, masks, T, addr, pa);
 }
 
-// GGML_CUDA_MOE4_SHARED_STREAM=1 (trial): the shared expert's gate and up (Q8_0, preloaded) on a stream of high priority
+// GGML_CUDA_MOE4_SHARED_STREAM=1 (trial): the shared expert's gate and up (Q8_0 / Q5_K, preloaded) on a stream of high priority
 // forked after the input (its xq) and joined before the down, as Basalt's shared_expert_multi (MIT, Jesus Gulfo): beside
 // the plan and the routed experts' gate. 16 blocks of 256 threads, a 32-row chunk each, every token
+template <ggml_type stype>
 static __global__ void __launch_bounds__(256) k_moe4_shared_gu(const int T, const block_q8_1 * __restrict__ xq,
         const char * __restrict__ sgate, const char * __restrict__ sup, block_q8_1 * __restrict__ mid) {
     const int chunk = blockIdx.x;
@@ -4933,7 +4933,7 @@ static __global__ void __launch_bounds__(256) k_moe4_shared_gu(const int T, cons
     __shared__ float act[8*32];
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int j = wave; j < 32; j += 8) {
-        moe4_project<GGML_TYPE_Q8_0, true>(sgate, sup, 32*chunk + j, j, lane, mask, xq, act);
+        moe4_project<stype, true>(sgate, sup, 32*chunk + j, j, lane, mask, xq, act);
     }
     __syncthreads();
     const int t = threadIdx.x / 32;
@@ -5353,7 +5353,7 @@ static __device__ __forceinline__ float moe4_sum16(float v) {
 
 // grid (2048 / 8, T), 128 threads: 8 rows of 16 lanes, each row over the 8 experts of its token in order then the shared one;
 // blocks ordered one range of rows for every token before the next (Citron's VERIFY_POSITIONS)
-template <ggml_type dtype, bool dpp = false>
+template <ggml_type dtype, bool dpp = false, ggml_type stype = GGML_TYPE_Q8_0>
 static __global__ void __launch_bounds__(128) k_moe4_down(const block_q8_1 * __restrict__ mid, const uint64_t * __restrict__ addr,
         const float * __restrict__ routing, const float * __restrict__ logits, const char * __restrict__ sdown, float * __restrict__ out,
         const volatile float * h_res, const volatile uint32_t * h_flag, const uint32_t * d_expect,
@@ -5425,7 +5425,8 @@ static __global__ void __launch_bounds__(128) k_moe4_down(const block_q8_1 * __r
             }
         }
     }
-    float v = moe4_dot<GGML_TYPE_Q8_0, 16, MOE4_FF/32>(sdown, row, MOE4_FF/32, mid + ((MOE4_USED + 1)*t + MOE4_USED)*(MOE4_FF/32), l16);
+    constexpr int sbpr = MOE4_FF / ggml_cuda_type_traits<stype>::qk;
+    float v = moe4_dot<stype, 16, sbpr>(sdown, row, sbpr, mid + ((MOE4_USED + 1)*t + MOE4_USED)*(MOE4_FF/32), l16);
     v = moe4_sum16<dpp>(v);
     if (l16 == 0) {
         const float g = 1.0f / (1.0f + expf(-logits[t*(MOE4_NEXP + 1) + MOE4_NEXP]));
@@ -5439,7 +5440,7 @@ static __global__ void __launch_bounds__(128) k_moe4_down(const block_q8_1 * __r
 // k_moe4_down without the wait for the host's rows (k_moe4_merge adds them), the timeline and the read check
 // (GGML_CUDA_MOE4_DOWN_PLAIN, default 2): less code to fetch cold between two layers (k_moe4_down 14.6 KiB). rolled: the
 // experts' loop not unrolled (one dot's code instead of 8), the routed sum in the same order
-template <ggml_type dtype, bool dpp, bool rolled>
+template <ggml_type dtype, bool dpp, bool rolled, ggml_type stype = GGML_TYPE_Q8_0>
 static __global__ void __launch_bounds__(128) k_moe4_down_plain(const block_q8_1 * __restrict__ mid, const uint64_t * __restrict__ addr,
         const float * __restrict__ routing, const float * __restrict__ logits, const char * __restrict__ sdown, float * __restrict__ out) {
     const int job = blockIdx.y*gridDim.x + blockIdx.x;
@@ -5472,7 +5473,8 @@ static __global__ void __launch_bounds__(128) k_moe4_down_plain(const block_q8_1
             routed += vr[slot]*routing[t*MOE4_USED + slot];
         }
     }
-    float v = moe4_dot<GGML_TYPE_Q8_0, 16, MOE4_FF/32>(sdown, row, MOE4_FF/32, mid + ((MOE4_USED + 1)*t + MOE4_USED)*(MOE4_FF/32), l16);
+    constexpr int sbpr = MOE4_FF / ggml_cuda_type_traits<stype>::qk;
+    float v = moe4_dot<stype, 16, sbpr>(sdown, row, sbpr, mid + ((MOE4_USED + 1)*t + MOE4_USED)*(MOE4_FF/32), l16);
     v = moe4_sum16<dpp>(v);
     if (l16 == 0) {
         const float g = 1.0f / (1.0f + expf(-logits[t*(MOE4_NEXP + 1) + MOE4_NEXP]));
@@ -5527,7 +5529,7 @@ static __global__ void __launch_bounds__(256) k_moe4_merge(const uint64_t * __re
 // against 504 places on a 7900 XT), the host's rows awaited once per block after the card's rows of every token. With a
 // block per (range, token), past one token the waiting blocks held every place and the rest of the down started after the
 // flag (15 Dec.: 504 resident, 256 x T blocks; the last block started after the flag in 72 % of the layers)
-template <ggml_type dtype>
+template <ggml_type dtype, ggml_type stype = GGML_TYPE_Q8_0>
 static __global__ void __launch_bounds__(128) k_moe4_down_rows(const block_q8_1 * __restrict__ mid, const uint64_t * __restrict__ addr,
         const float * __restrict__ routing, const float * __restrict__ logits, const char * __restrict__ sdown, float * __restrict__ out,
         const volatile float * h_res, const volatile uint32_t * h_flag, const uint32_t * d_expect, const int T,
@@ -5569,7 +5571,8 @@ static __global__ void __launch_bounds__(128) k_moe4_down_rows(const block_q8_1 
                 }
             }
         }
-        float v = moe4_dot<GGML_TYPE_Q8_0, 16, MOE4_FF/32>(sdown, row, MOE4_FF/32, mid + ((MOE4_USED + 1)*t + MOE4_USED)*(MOE4_FF/32), l16);
+        constexpr int sbpr = MOE4_FF / ggml_cuda_type_traits<stype>::qk;
+        float v = moe4_dot<stype, 16, sbpr>(sdown, row, sbpr, mid + ((MOE4_USED + 1)*t + MOE4_USED)*(MOE4_FF/32), l16);
         v = warp_reduce_sum<16>(v);
         if (l16 == 0) {
             const float g = 1.0f / (1.0f + expf(-logits[t*(MOE4_NEXP + 1) + MOE4_NEXP]));
@@ -5628,6 +5631,10 @@ static bool moe4_type_ok(const ggml_type t) {
 bool ggml_cuda_moe4_supported(const ggml_type gu_type, const ggml_type down_type) {
     // IQ1_M: gate / up only (ISTA's Qwen4 IQ3_XXS, layer 1), by the generic dot product
     return (moe4_type_ok(gu_type) || gu_type == GGML_TYPE_IQ1_M) && moe4_type_ok(down_type);
+}
+bool ggml_cuda_moe4_shared_supported(const ggml_type sg_type, const ggml_type sd_type) {
+    const auto ok = [](const ggml_type t) { return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_K; };
+    return ok(sg_type) && ok(sd_type);
 }
 
 // the guard's record (moe4_diag), allocated once, read after each synchronize of the backend (ggml_cuda_moe4_check)
@@ -5775,9 +5782,12 @@ void ggml_cuda_moe4(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args &
 
 // legacy (MOE4_CHECK's second run): the gate as before 22 Dec. (generic dot product of the routed experts, the shared one in the
 // gate's launch)
-static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, char * keep, const bool legacy) {
+static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_moe4_args & a, char * keep, const bool legacy_want) {
     cudaStream_t stream = ctx.stream();
     const int T = a.T;
+    // non-Q8_0 shared experts run in the plan's or shared stream's launch, keeping k_moe4_gate's Q8_0 code
+    const bool shared_apart_force = a.sg_type != GGML_TYPE_Q8_0;
+    const bool legacy = legacy_want && !shared_apart_force;
     const size_t s_logits = GGML_PAD((size_t) T*(MOE4_NEXP + 1)*sizeof(float), 256);
     const size_t s_xq     = GGML_PAD((size_t) T*(MOE4_EMB/32)*sizeof(block_q8_1), 256);
     const size_t s_ids    = GGML_PAD((size_t) T*MOE4_USED*sizeof(int32_t), 256);
@@ -5805,7 +5815,8 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
 #else
     constexpr bool fuse_plan_default = false;
 #endif // defined(GGML_USE_HIP)
-    static const bool fuse_plan = [] { const char * e = getenv("GGML_CUDA_MOE4_FUSE_PLAN"); return e ? atoi(e) != 0 : fuse_plan_default; }();
+    static const bool fuse_plan_env = [] { const char * e = getenv("GGML_CUDA_MOE4_FUSE_PLAN"); return e ? atoi(e) != 0 : fuse_plan_default; }();
+    const bool fuse_plan = fuse_plan_env && !shared_apart_force;
     // GGML_CUDA_MOE4_ACT8_FENCE: the q8_0 activations for the host's CPU rows. 3 (default on NVIDIA) copied by the plan's block 0
     // before the system fence it makes for the ids (each thread fences its own writes, then the publication); 1 by the
     // input kernel, a system fence per warp (before); 0 no fence (trial, not ordered by the memory model). RTX 3090,
@@ -5821,8 +5832,10 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     static const int act8_fence = getenv("GGML_CUDA_MOE4_ACT8_FENCE") ? atoi(getenv("GGML_CUDA_MOE4_ACT8_FENCE")) : act8_fence_default;
     const bool act8_in_plan  = act8_fence == 3 && !fuse_plan && a.h_act8 != nullptr;
     const bool act8_in_input = !act8_in_plan;
-    static const bool moe4_preload = [] { const char * e = getenv("GGML_CUDA_MOE4_PRELOAD"); return e == nullptr || atoi(e) != 0; }();
-    static const bool moe4_spre = [] { const char * e = getenv("GGML_CUDA_MOE4_SPRE"); return e == nullptr || atoi(e) != 0; }();
+    static const bool moe4_preload_env = [] { const char * e = getenv("GGML_CUDA_MOE4_PRELOAD"); return e == nullptr || atoi(e) != 0; }();
+    const bool moe4_preload = moe4_preload_env || shared_apart_force;
+    static const bool moe4_spre_env = [] { const char * e = getenv("GGML_CUDA_MOE4_SPRE"); return e == nullptr || atoi(e) != 0; }();
+    const bool moe4_spre = moe4_spre_env || shared_apart_force;
     // GGML_CUDA_MOE4_SHARED_PLAN: 1 the shared expert in the plan's launch, 0 in the gate's; unset: HIP 1; NVIDIA 1 when
     // the plan may wait for the host (expert cache: the shared expert's 16 blocks run during that wait), 0 when every
     // expert is on the card: its 16 blocks beside a plan that waits for nothing are the step's tail there, bounded by
@@ -5831,10 +5844,10 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     // 12.165 -> 11.707 (prose); no draft 5.928 -> 5.817. With the cache (partial pool): nothing readable either way.
     static const int shared_plan_env = [] { const char * e = getenv("GGML_CUDA_MOE4_SHARED_PLAN"); return e == nullptr ? -1 : atoi(e) != 0 ? 1 : 0; }();
 #if defined(GGML_USE_HIP)
-    const bool shared_plan_want = shared_plan_env != 0;
+    const bool shared_plan_want = shared_plan_env != 0 || shared_apart_force;
 #else
     const bool host_plan = a.table || a.hplan || a.mail || a.h_ids || a.fp || a.defer_wait || a.h_act8;
-    const bool shared_plan_want = shared_plan_env < 0 ? host_plan : shared_plan_env != 0;
+    const bool shared_plan_want = (shared_plan_env < 0 ? host_plan : shared_plan_env != 0) || shared_apart_force;
 #endif // defined(GGML_USE_HIP)
 #if !defined(GGML_USE_HIP)
     static const bool shared_stream_env = getenv("GGML_CUDA_MOE4_SHARED_STREAM") && atoi(getenv("GGML_CUDA_MOE4_SHARED_STREAM")) != 0;
@@ -5873,7 +5886,11 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
         const int dev = ctx.device;
         CUDA_CHECK(cudaEventRecord(s_fork[dev], stream));
         CUDA_CHECK(cudaStreamWaitEvent(s_side[dev], s_fork[dev], 0));
-        k_moe4_shared_gu<<<MOE4_FF/32, 256, 0, s_side[dev]>>>(T, xq, (const char *) a.sgate, (const char *) a.sup, mid);
+        switch (a.sg_type) {
+            case GGML_TYPE_Q8_0: k_moe4_shared_gu<GGML_TYPE_Q8_0><<<MOE4_FF/32, 256, 0, s_side[dev]>>>(T, xq, (const char *) a.sgate, (const char *) a.sup, mid); break;
+            case GGML_TYPE_Q5_K: k_moe4_shared_gu<GGML_TYPE_Q5_K><<<MOE4_FF/32, 256, 0, s_side[dev]>>>(T, xq, (const char *) a.sgate, (const char *) a.sup, mid); break;
+            default: GGML_ABORT("moe4: shared gate type");
+        }
         CUDA_CHECK(cudaEventRecord(s_join[dev], s_side[dev]));
     }
     moe4_plan_args pa = {};
@@ -5906,13 +5923,20 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
         static const bool plain_ok = [] { const char * e = getenv("GGML_CUDA_MOE4_PLAN_PLAIN"); return e == nullptr || atoi(e) != 0; }();
         const bool plain = plain_ok && !pa.table && !pa.hplan && !pa.mail && !pa.h_ids && !pa.fp && !pa.defer_wait && !pa.tl && !pa.h_act8;
         if (shared_plan) {
-            if (plain) {
-                k_moe4_plan<true, true><<<1 + MOE4_FF/32, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, xq,
-                    (const char *) a.sgate, (const char *) a.sup, mid);
-            } else {
-                k_moe4_plan<false, true><<<1 + MOE4_FF/32, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, xq,
-                    (const char *) a.sgate, (const char *) a.sup, mid);
+#define MOE4_SHARED_PLAN(pl) \
+            switch (a.sg_type) { \
+                case GGML_TYPE_Q8_0: k_moe4_plan<pl, true, GGML_TYPE_Q8_0><<<1 + MOE4_FF/32, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, xq, \
+                    (const char *) a.sgate, (const char *) a.sup, mid); break; \
+                case GGML_TYPE_Q5_K: k_moe4_plan<pl, true, GGML_TYPE_Q5_K><<<1 + MOE4_FF/32, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, xq, \
+                    (const char *) a.sgate, (const char *) a.sup, mid); break; \
+                default: GGML_ABORT("moe4: shared gate type"); \
             }
+            if (plain) {
+                MOE4_SHARED_PLAN(true)
+            } else {
+                MOE4_SHARED_PLAN(false)
+            }
+#undef MOE4_SHARED_PLAN
         } else if (plain) {
             k_moe4_plan<true><<<1, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, nullptr, nullptr, nullptr, nullptr);
         } else {
@@ -5922,7 +5946,7 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     const bool shared_apart = shared_plan || (shared_stream && !fuse_plan);
     const dim3 g3((shared_apart ? MOE4_USED : MOE4_USED + 1)*(MOE4_FF/32), T);
 #if defined(GGML_USE_HIP)
-    constexpr bool nosh_gate = false;   // not measured on RDNA (the registers' thresholds differ)
+    const bool nosh_gate = shared_apart_force;   // not measured on RDNA (the registers' thresholds differ)
 #else
     // the gate's instance without the shared expert's code when its slot is not in this grid (k_moe4_gate's nosh)
     const bool nosh_gate = shared_apart && moe4_spre && moe4_preload && !legacy;
@@ -5993,10 +6017,16 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     }
     const bool merge = late_merge && a.h_flag;   // the host's rows (with the cache)
     const dim3 g4(MOE4_EMB/8, T);
+#define MOE4_SD(CALL) \
+    switch (a.sd_type) { \
+        case GGML_TYPE_Q8_0: { constexpr ggml_type st = GGML_TYPE_Q8_0; CALL; break; } \
+        case GGML_TYPE_Q5_K: { constexpr ggml_type st = GGML_TYPE_Q5_K; CALL; break; } \
+        default: GGML_ABORT("moe4: shared down type"); \
+    }
     if (merge_mode == 2 && a.h_flag) {
         switch (a.down_type) {
-#define MOE4_R(tt) case tt: k_moe4_down_rows<tt><<<MOE4_EMB/8, 128, 0, stream>>>(mid, addr, routing, logits, \
-            (const char *) a.sdown, a.out, a.h_res, a.h_flag, a.d_expect, T, ids, a.fp, a.fp_bad, a.slot, a.tl); break;
+#define MOE4_R(tt) case tt: MOE4_SD((k_moe4_down_rows<tt, st><<<MOE4_EMB/8, 128, 0, stream>>>(mid, addr, routing, logits, \
+            (const char *) a.sdown, a.out, a.h_res, a.h_flag, a.d_expect, T, ids, a.fp, a.fp_bad, a.slot, a.tl))); break;
             MOE4_R(GGML_TYPE_IQ2_XXS) MOE4_R(GGML_TYPE_IQ2_XS) MOE4_R(GGML_TYPE_IQ2_S) MOE4_R(GGML_TYPE_IQ3_XXS)
             MOE4_R(GGML_TYPE_IQ3_S) MOE4_R(GGML_TYPE_Q8_0) MOE4_R(GGML_TYPE_Q4_K) MOE4_R(GGML_TYPE_Q5_K) MOE4_R(GGML_TYPE_Q6_K)
             MOE4_R(GGML_TYPE_IQ4_XS) MOE4_R(GGML_TYPE_IQ4_K) MOE4_R(GGML_TYPE_IQ5_K) MOE4_R(GGML_TYPE_IQ6_K)
@@ -6011,9 +6041,12 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     static const int down_plain = getenv("GGML_CUDA_MOE4_DOWN_PLAIN") ? atoi(getenv("GGML_CUDA_MOE4_DOWN_PLAIN")) : 2;
     if (down_plain && moe4_dpp16 && (!a.h_flag || merge) && !a.tl && !a.fp) {
         switch (a.down_type) {
-#define MOE4_P(tt) case tt: if (down_plain == 2) k_moe4_down_plain<tt, true, true><<<g4, 128, 0, stream>>>(mid, addr, routing, logits, \
-            (const char *) a.sdown, a.out); else k_moe4_down_plain<tt, true, false><<<g4, 128, 0, stream>>>(mid, addr, routing, logits, \
-            (const char *) a.sdown, a.out); break;
+#define MOE4_P(tt) case tt: \
+            if (down_plain == 2) { MOE4_SD((k_moe4_down_plain<tt, true, true, st><<<g4, 128, 0, stream>>>(mid, addr, routing, logits, \
+                (const char *) a.sdown, a.out))) } \
+            else { MOE4_SD((k_moe4_down_plain<tt, true, false, st><<<g4, 128, 0, stream>>>(mid, addr, routing, logits, \
+                (const char *) a.sdown, a.out))) } \
+            break;
             MOE4_P(GGML_TYPE_IQ2_XXS) MOE4_P(GGML_TYPE_IQ2_XS) MOE4_P(GGML_TYPE_IQ2_S) MOE4_P(GGML_TYPE_IQ3_XXS)
             MOE4_P(GGML_TYPE_IQ3_S) MOE4_P(GGML_TYPE_Q8_0) MOE4_P(GGML_TYPE_Q4_K) MOE4_P(GGML_TYPE_Q5_K) MOE4_P(GGML_TYPE_Q6_K)
             MOE4_P(GGML_TYPE_IQ4_XS) MOE4_P(GGML_TYPE_IQ4_K) MOE4_P(GGML_TYPE_IQ5_K) MOE4_P(GGML_TYPE_IQ6_K)
@@ -6026,14 +6059,17 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
         return;
     }
     switch (a.down_type) {
-#define MOE4_D(tt) case tt: if (moe4_dpp16) k_moe4_down<tt, true><<<g4, 128, 0, stream>>>(mid, addr, routing, logits, \
-            (const char *) a.sdown, a.out, a.h_res, a.h_flag, a.d_expect, ids, a.fp, a.fp_bad, a.slot, a.tl, merge); \
-            else k_moe4_down<tt><<<g4, 128, 0, stream>>>(mid, addr, routing, logits, \
-            (const char *) a.sdown, a.out, a.h_res, a.h_flag, a.d_expect, ids, a.fp, a.fp_bad, a.slot, a.tl, merge); break;
+#define MOE4_D(tt) case tt: \
+            if (moe4_dpp16) { MOE4_SD((k_moe4_down<tt, true, st><<<g4, 128, 0, stream>>>(mid, addr, routing, logits, \
+                (const char *) a.sdown, a.out, a.h_res, a.h_flag, a.d_expect, ids, a.fp, a.fp_bad, a.slot, a.tl, merge))) } \
+            else { MOE4_SD((k_moe4_down<tt, false, st><<<g4, 128, 0, stream>>>(mid, addr, routing, logits, \
+                (const char *) a.sdown, a.out, a.h_res, a.h_flag, a.d_expect, ids, a.fp, a.fp_bad, a.slot, a.tl, merge))) } \
+            break;
         MOE4_D(GGML_TYPE_IQ2_XXS) MOE4_D(GGML_TYPE_IQ2_XS) MOE4_D(GGML_TYPE_IQ2_S) MOE4_D(GGML_TYPE_IQ3_XXS)
         MOE4_D(GGML_TYPE_IQ3_S) MOE4_D(GGML_TYPE_Q8_0) MOE4_D(GGML_TYPE_Q4_K) MOE4_D(GGML_TYPE_Q5_K) MOE4_D(GGML_TYPE_Q6_K)
         MOE4_D(GGML_TYPE_IQ4_XS) MOE4_D(GGML_TYPE_IQ4_K) MOE4_D(GGML_TYPE_IQ5_K) MOE4_D(GGML_TYPE_IQ6_K)
 #undef MOE4_D
+#undef MOE4_SD
         default: GGML_ABORT("moe4: down type");
     }
     if (merge) {
