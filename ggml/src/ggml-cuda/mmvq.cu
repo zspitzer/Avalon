@@ -5948,12 +5948,8 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     }
     const bool shared_apart = shared_plan || (shared_stream && !fuse_plan);
     const dim3 g3((shared_apart ? MOE4_USED : MOE4_USED + 1)*(MOE4_FF/32), T);
-#if defined(GGML_USE_HIP)
-    const bool nosh_gate = shared_apart_force;   // not measured on RDNA (the registers' thresholds differ)
-#else
     // the gate's instance without the shared expert's code when its slot is not in this grid (k_moe4_gate's nosh)
     const bool nosh_gate = shared_apart && moe4_spre && moe4_preload && !legacy;
-#endif // defined(GGML_USE_HIP)
     for (int pass = 0; pass < (a.split_flag ? 2 : 1); pass++) {
         const uint32_t * m = masks;
         if (pass == 1) {
