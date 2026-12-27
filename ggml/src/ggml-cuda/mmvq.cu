@@ -5633,7 +5633,7 @@ bool ggml_cuda_moe4_supported(const ggml_type gu_type, const ggml_type down_type
     return (moe4_type_ok(gu_type) || gu_type == GGML_TYPE_IQ1_M) && moe4_type_ok(down_type);
 }
 bool ggml_cuda_moe4_shared_supported(const ggml_type sg_type, const ggml_type sd_type) {
-    const auto ok = [](const ggml_type t) { return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_K; };
+    const auto ok = [](const ggml_type t) { return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K; };
     return ok(sg_type) && ok(sd_type);
 }
 
@@ -5889,6 +5889,7 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
         switch (a.sg_type) {
             case GGML_TYPE_Q8_0: k_moe4_shared_gu<GGML_TYPE_Q8_0><<<MOE4_FF/32, 256, 0, s_side[dev]>>>(T, xq, (const char *) a.sgate, (const char *) a.sup, mid); break;
             case GGML_TYPE_Q5_K: k_moe4_shared_gu<GGML_TYPE_Q5_K><<<MOE4_FF/32, 256, 0, s_side[dev]>>>(T, xq, (const char *) a.sgate, (const char *) a.sup, mid); break;
+            case GGML_TYPE_Q4_K: k_moe4_shared_gu<GGML_TYPE_Q4_K><<<MOE4_FF/32, 256, 0, s_side[dev]>>>(T, xq, (const char *) a.sgate, (const char *) a.sup, mid); break;
             default: GGML_ABORT("moe4: shared gate type");
         }
         CUDA_CHECK(cudaEventRecord(s_join[dev], s_side[dev]));
@@ -5928,6 +5929,8 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
                 case GGML_TYPE_Q8_0: k_moe4_plan<pl, true, GGML_TYPE_Q8_0><<<1 + MOE4_FF/32, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, xq, \
                     (const char *) a.sgate, (const char *) a.sup, mid); break; \
                 case GGML_TYPE_Q5_K: k_moe4_plan<pl, true, GGML_TYPE_Q5_K><<<1 + MOE4_FF/32, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, xq, \
+                    (const char *) a.sgate, (const char *) a.sup, mid); break; \
+                case GGML_TYPE_Q4_K: k_moe4_plan<pl, true, GGML_TYPE_Q4_K><<<1 + MOE4_FF/32, 256, 0, stream>>>(logits, ids, routing, masks, T, addr, pa, xq, \
                     (const char *) a.sgate, (const char *) a.sup, mid); break; \
                 default: GGML_ABORT("moe4: shared gate type"); \
             }
@@ -6021,6 +6024,7 @@ static void ggml_cuda_moe4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_
     switch (a.sd_type) { \
         case GGML_TYPE_Q8_0: { constexpr ggml_type st = GGML_TYPE_Q8_0; CALL; break; } \
         case GGML_TYPE_Q5_K: { constexpr ggml_type st = GGML_TYPE_Q5_K; CALL; break; } \
+        case GGML_TYPE_Q4_K: { constexpr ggml_type st = GGML_TYPE_Q4_K; CALL; break; } \
         default: GGML_ABORT("moe4: shared down type"); \
     }
     if (merge_mode == 2 && a.h_flag) {
