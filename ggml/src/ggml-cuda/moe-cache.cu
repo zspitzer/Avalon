@@ -715,6 +715,14 @@ struct moe_cache_device {
     int main_last = -1;
     bool step_done = false;        // main_last served: the next graph launch is the determinism boundary
     bool residency_frozen = false; // deterministic mode: no admissions or valid publication until the boundary
+    struct commit_entry {
+        int pool = -1;
+        int slot = -1;
+        uint32_t generation = 0;
+        moe_cache_key key{};
+        bool rewarm = false;
+    };
+    std::vector<commit_entry> commit_list;   // completed fills published at the next boundary
     // PREGATE (moe_pregate_k): prefetches of the experts predicted for the next layer, served only
     // in the window from a layer's CPU rows done to the next layer's publication (CPU idle, GPU on the rest
     // of the layer in VRAM), after the ordinary fills
@@ -2401,17 +2409,22 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                 if (slot.state == moe_cache_slot_state::copying &&
                     slot.generation == job.generation && slot.key == job.key) {
                     if (error == cudaSuccess) {
-                        slot.state = moe_cache_slot_state::valid;
-                        if (job.rewarm) {
-                            // restored hottest first, each one colder than the last: at the
-                            // cold end they take back their place in the LRU
-                            moe_cache_lru_push_front(*pool, job.slot);
-                            device->rewarm_restored++;
+                        if (device->residency_frozen) {
+                            device->commit_list.push_back({job.pool, job.slot, job.generation, job.key, job.rewarm});
                         } else {
-                            moe_cache_lru_push_back(*pool, job.slot);
+                            slot.state = moe_cache_slot_state::valid;
+                            if (job.rewarm) {
+                                // restored hottest first, each one colder than the last: at the
+                                // cold end they take back their place in the LRU
+                                moe_cache_lru_push_front(*pool, job.slot);
+                                device->rewarm_restored++;
+                            } else {
+                                moe_cache_lru_push_back(*pool, job.slot);
+                            }
+                            device->demand_count.erase(job.key);
+                            device->fills++;
                         }
-                        device->demand_count.erase(job.key);
-                        device->fills++;
+                    }
                     } else {
                         moe_cache_slot_reset(*pool, job.slot, true);
                         device->fill_failures++;
@@ -12610,6 +12623,52 @@ static void moe_cache_deterministic_boundary(moe_cache_session & session, moe_ca
         return (device.queue.empty() && !device.inflight && !device.pg_busy) ||
             session.stopping || device.dead.load();
     });
+    std::sort(device.commit_list.begin(), device.commit_list.end(), [](const auto & a, const auto & b) {
+        return a.pool != b.pool ? a.pool < b.pool :
+            a.key.expert != b.key.expert ? a.key.expert < b.key.expert : (uintptr_t) a.key.tensor < (uintptr_t) b.key.tensor;
+    });
+    for (const auto & c : device.commit_list) {
+        if (c.pool < 0 || c.pool >= (int) device.pools.size() || !device.pools[c.pool]) {
+            continue;
+        }
+        moe_cache_pool & pool = *device.pools[c.pool];
+        if (c.slot < 0 || c.slot >= pool.n_slots) {
+            continue;
+        }
+        moe_cache_slot & slot = pool.slots[c.slot];
+        if (slot.state != moe_cache_slot_state::copying || slot.generation != c.generation || slot.key != c.key) {
+            continue;
+        }
+        slot.state = moe_cache_slot_state::valid;
+        if (c.rewarm) {
+            moe_cache_lru_push_front(pool, c.slot);
+            device.rewarm_restored++;
+        } else {
+            moe_cache_lru_push_back(pool, c.slot);
+        }
+        device.demand_count.erase(c.key);
+        device.fills++;
+    }
+    device.commit_list.clear();
+    device.residency_frozen = false;
+    int inserts = std::max(1, session.config.inserts_per_plan / 2);
+    for (const auto & k : device.deferred) {
+        if (inserts <= 0 || k.pool < 0 || k.pool >= (int) device.pools.size() || !device.pools[k.pool]) {
+            break;
+        }
+        moe_cache_pool & pool = *device.pools[k.pool];
+        if (!pool.slab || pool.map.count(k.key)) {
+            continue;
+        }
+        bool wake_worker = false;
+        if (moe_cache_enqueue_locked(session, device, pool, k.pool, k.key.tensor, k.key.expert,
+                                     pool.expert_size, inserts, wake_worker, true, false, false, k.freq, k.contest)) {
+            device.demand_count.erase(k.key);
+            if (wake_worker) {
+                session.cv.notify_all();
+            }
+        }
+    }
     device.deferred.clear();
     device.residency_frozen = true;
     device.step_done = false;
