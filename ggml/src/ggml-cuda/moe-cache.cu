@@ -450,6 +450,8 @@ struct moe_cache_config {
     double depth_window[3] = {32768, 2, 250000};
     // deferred admissions (GGML_CUDA_MOE_CACHE_DEFER=0 disables): see moe_hosted_admit_deferred
     bool defer = true;
+    // GGML_CUDA_MOE_CACHE_DETERMINISTIC=1: one residency snapshot per pass (no mid-step fills or publication)
+    bool deterministic = false;
     // a pass's deferred admissions can come in bursts (up to ~180 after a long prefill)
     int queue_max = 1024;
     size_t queue_mb = 4096;
@@ -711,6 +713,8 @@ struct moe_cache_device {
     bool deferring = false;   // a main-model layer's plan runs: an admission is recorded, not made
     int main_first = -1;
     int main_last = -1;
+    bool step_done = false;        // main_last served: the next graph launch is the determinism boundary
+    bool residency_frozen = false; // deterministic mode: no admissions or valid publication until the boundary
     // PREGATE (moe_pregate_k): prefetches of the experts predicted for the next layer, served only
     // in the window from a layer's CPU rows done to the next layer's publication (CPU idle, GPU on the rest
     // of the layer in VRAM), after the ordinary fills
@@ -1222,6 +1226,9 @@ static moe_cache_config moe_cache_read_config() {
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_SERIAL_FILL", 0, 1, value)) {
         config.serial_fill = value != 0;
         config.serial_fill_explicit = true;
+    }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_DETERMINISTIC", 0, 1, value)) {
+        config.deterministic = value != 0;
     }
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_DEDICATED_MMV", 0, 1, value)) {
         config.force_dedicated_mmv = value != 0;
@@ -4947,6 +4954,7 @@ static void * moe_cache_session_create(
                     moe_cache_default_min_expert_bytes(capability));
             minimum_capability = std::min(minimum_capability, capability);
             session->devices.emplace_back(new moe_cache_device(logical, physical));
+            session->devices.back()->step_done = session->config.deterministic;
             session->devices.back()->lfu = session->config.lfu;
             session->devices.back()->backend_ctx = context;
             session->devices.back()->automatic_reserve_bytes =
@@ -5430,6 +5438,10 @@ static bool moe_cache_enqueue_locked(
         moe_cache_pool & pool, int pool_index, const void * host_base,
         int32_t expert, size_t expert_size, int & inserts_left,
         bool & wake_worker, bool allow_eviction, bool rewarm, bool pregate, uint16_t freq, bool contest) {
+    if (device.residency_frozen) {
+        return false;
+    }
+
     GGML_UNUSED(expert_size);   // the entry: pool.expert_size
     const moe_cache_key key{host_base, expert};
     if (device.deferring && !rewarm && !pregate) {
@@ -5631,7 +5643,7 @@ static void moe_cache_rewarm_start_locked(moe_cache_session & session, moe_cache
 // restoration. A restored entry joins the LRU at its cold end with a count of 1. Called when the restoration starts
 // and after every fill.
 static void moe_cache_rewarm_feed_locked(moe_cache_session & session, moe_cache_device & device) {
-    if (!device.rewarm_active || !device.queue.empty() || session.stopping || device.dead.load()) {
+    if (device.residency_frozen || !device.rewarm_active || !device.queue.empty() || session.stopping || device.dead.load()) {
         return;
     }
     while (device.rewarm_next < device.rewarm_order.size()) {
@@ -9777,6 +9789,10 @@ static void moe_hosted_admit_deferred(moe_hosted_state & st, moe_hosted_layer & 
         return;
     }
     std::lock_guard<std::mutex> lock(session.mu);
+    if (device.residency_frozen) {
+        device.deferred.clear();
+        return;
+    }
     if (device.main_first < 0 || layer.layer_number < device.main_first || layer.layer_number > device.main_last) {
         return;
     }
@@ -10210,7 +10226,7 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
         }
         const bool defer = session.config.defer && device.main_first >= 0 &&
             layer.layer_number >= device.main_first && layer.layer_number <= device.main_last;
-        if (layer.layer_number == device.main_first && device.rewarm_armed) {
+        if (layer.layer_number == device.main_first && device.rewarm_armed && !session.config.deterministic) {
             device.rewarm_armed = false;
             moe_cache_rewarm_start_locked(session, device);
             if (moe_cache_rewarm_bulk_on() && device.rewarm_active) {
@@ -10234,6 +10250,9 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
                         std::all_of(device.queue.begin(), device.queue.end(), [](const moe_cache_job & j) { return j.rewarm; })) ||
                     session.stopping || device.dead.load();
             });
+        }
+        if (session.config.deterministic && layer.layer_number == device.main_last) {
+            device.step_done = true;
         }
         moe_hosted_unpin_locked(st);
 
@@ -10976,6 +10995,9 @@ static void moe_hosted_pregate(moe_hosted_state * st, uint32_t slot, moe_hosted_
     moe_cache_session & session = *st->session;
     moe_cache_device & device = *st->device;
     std::lock_guard<std::mutex> lock(session.mu);
+    if (device.residency_frozen) {
+        return;
+    }
     const int32_t * pred = layer->h_pred;
     device.pg_cands.clear();
     device.pg_next = 0;
@@ -12582,6 +12604,17 @@ void ggml_cuda_moe_hosted_capture_end(const void * owner) {
     g_hosted_capturing.clear();
 }
 
+static void moe_cache_deterministic_boundary(moe_cache_session & session, moe_cache_device & device) {
+    std::unique_lock<std::mutex> lock(session.mu);
+    session.idle_cv.wait(lock, [&] {
+        return (device.queue.empty() && !device.inflight && !device.pg_busy) ||
+            session.stopping || device.dead.load();
+    });
+    device.deferred.clear();
+    device.residency_frozen = true;
+    device.step_done = false;
+}
+
 void ggml_cuda_moe_hosted_graph_launch(const void * owner) {
     std::lock_guard<std::mutex> lock(g_hosted_mu);
     const auto it = g_hosted_graphs.find(owner);
@@ -12594,6 +12627,11 @@ void ggml_cuda_moe_hosted_graph_launch(const void * owner) {
             continue;
         }
         moe_hosted_state * st = entry->second.get();
+        if (st->session && st->device && st->session->config.deterministic && st->device->step_done &&
+            !st->device->residency_frozen) {
+            moe_cache_deterministic_boundary(*st->session, *st->device);
+        }
+
         {
             std::lock_guard<std::mutex> lock_s(st->server_mu);
             st->server_pending += blocks.second;
