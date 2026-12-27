@@ -13,8 +13,7 @@ hf download unsloth/Qwen3.8-Flash-Next-GGUF mmproj-F16.gguf --local-dir Qwen3.8-
 hf download ggml-org/Qwen4-35B-A3B-GGUF mmproj-Qwen4-35B-A3B-Q8_0.gguf --local-dir Qwen4-35B-A3B-Avalon-GGUF
 ```
 
-then add to the `llama-server` command of the [README](../README.md#run):
-
+then add to the `llama-server` command of [getting-started.md](getting-started.md#run-by-hand):
 ```
 --mmproj mmproj-F16.gguf --no-mmproj-offload
 ```
