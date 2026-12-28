@@ -2067,6 +2067,44 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             const void * src = parts ? (const void *) parts[0] : pinned(j.source[0], j.bytes) ? j.source[0] : (const void *) buf;
             err = cudaMemcpyAsync(dst, src, j.bytes, cudaMemcpyHostToDevice, stream);
         }
+#if defined(GGML_USE_HIP) && defined(HIP_VERSION) && HIP_VERSION >= 70200000
+        static const bool batch_copy = []() {
+            const char * env = std::getenv("GGML_CUDA_MOE_BATCH_COPY");
+            return env != nullptr && std::atoi(env) != 0 &&
+                ggml_hip_copy_ring_get_config().n == 0;
+        }();
+        if (!j.whole && batch_copy) {
+            if (const auto fn = ggml_hip_memcpy_batch_fn_get()) {
+                void * dsts[MOE_ROLES + 1];
+                void * srcs[MOE_ROLES + 1];
+                size_t sizes[MOE_ROLES + 1];
+                int n = 0;
+                for (int r = 0; r < MOE_ROLES; r++) {
+                    const size_t bytes = j.role_bytes[r] + (j.pad_follows[r] ? p->role_pad[r] : 0);
+                    const void * src = parts ? (const void *) parts[r] :
+                        pinned(j.source[r], bytes) ? j.source[r] : (const void *) (buf + p->role_offset[r]);
+                    dsts[n] = (void *) (dst + p->role_offset[r]);
+                    srcs[n] = const_cast<void *>(src);
+                    sizes[n] = bytes;
+                    n++;
+                    if (p->role_pad[r] && !j.pad_follows[r]) {
+                        dsts[n] = (void *) (dst + p->role_offset[r] + p->role_bytes[r]);
+                        srcs[n] = const_cast<void *>(src);
+                        sizes[n] = p->role_pad[r];
+                        n++;
+                    }
+                }
+                size_t fail_idx = 0;
+                err = fn(dsts, srcs, sizes, n, nullptr, nullptr, 0, &fail_idx, stream);
+                if (err != cudaSuccess) {
+                    MOE_CACHE_LOG("[moe-cache] CUDA%d batch copy failed (%s, entry %zu/%d)\n",
+                        device->physical, cudaGetErrorString(err), fail_idx, n);
+                }
+                return err;
+            }
+        }
+#endif
+
         for (int r = 0; r < MOE_ROLES && err == cudaSuccess && !j.whole; r++) {
             const size_t bytes = j.role_bytes[r] + (j.pad_follows[r] ? p->role_pad[r] : 0);
             const void * src = parts ? (const void *) parts[r] :

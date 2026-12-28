@@ -194,3 +194,22 @@ inline hipError_t ggml_hip_copy(void * dst, const void * src, size_t size, hipMe
     const hipError_t status = ggml_hip_copy_async(dst, src, size, kind, nullptr);
     return status == hipSuccess ? hipStreamSynchronize(nullptr) : status;
 }
+
+#if defined(HIP_VERSION) && HIP_VERSION >= 70200000
+using ggml_hip_memcpy_batch_fn = hipError_t (*)(void **, void **, size_t *, size_t,
+                                                hipMemcpyAttributes *, size_t *, size_t,
+                                                size_t *, hipStream_t);
+
+// Null when the runtime predates hipMemcpyBatchAsync, so callers keep the per-copy path.
+inline ggml_hip_memcpy_batch_fn ggml_hip_memcpy_batch_fn_get() {
+    static const ggml_hip_memcpy_batch_fn fn = []() -> ggml_hip_memcpy_batch_fn {
+        void * pfn = nullptr;
+        if (hipGetProcAddress("hipMemcpyBatchAsync", &pfn, 0, 0, nullptr) != hipSuccess ||
+            pfn == nullptr) {
+            return nullptr;
+        }
+        return reinterpret_cast<ggml_hip_memcpy_batch_fn>(pfn);
+    }();
+    return fn;
+}
+#endif
