@@ -170,23 +170,20 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_score(
         }
 #pragma unroll 1
         for (int r0 = 0; r0 < 32; r0 += HP_RU) {
-            uint4 h[HP_RU][NB];
-            half  d[HP_RU][NB];
-#pragma unroll
+#pragma unroll 1
             for (int rr = 0; rr < HP_RU; ++rr) {
+                uint4 h[NB];
+                half  d[NB];
                 const int row = min(tile * 32 + r0 + rr, n_rows - 1);
                 const char * wr = w + (size_t) row * RB;
 #pragma unroll
                 for (int j = 0; j < NB; ++j) {
                     const int g = lane + 32 * j;
                     if (g < NG) {
-                        h[rr][j] = hp_ld(wr + (size_t) g * 16);
-                        d[rr][j] = hp_ldh(wr + NG * 32 + g * 2);
+                        h[j] = hp_ld(wr + (size_t) g * 16);
+                        d[j] = hp_ldh(wr + NG * 32 + g * 2);
                     }
                 }
-            }
-#pragma unroll
-            for (int rr = 0; rr < HP_RU; ++rr) {
                 float a[T], sl[T];
 #pragma unroll
                 for (int c = 0; c < T; ++c) {
@@ -197,8 +194,8 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_score(
                 for (int j = 0; j < NB; ++j) {
                     const int g = lane + 32 * j;
                     if (g < NG) {
-                        const uint4 wk = h[rr][j];
-                        const float df = __half2float(d[rr][j]);
+                        const uint4 wk = h[j];
+                        const float df = __half2float(d[j]);
                         const float ad = fabsf(df);
                         const int lo0 = (int) ( wk.x       & 0x0F0F0F0Fu), hi0 = (int) ((wk.x >> 4) & 0x0F0F0F0Fu);
                         const int lo1 = (int) ( wk.y       & 0x0F0F0F0Fu), hi1 = (int) ((wk.y >> 4) & 0x0F0F0F0Fu);
@@ -337,24 +334,21 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_full(
     __syncthreads();
     const int n_groups = (n_rows + RU - 1) / RU;
     for (int grp = blockIdx.x * HP_SCORE_WARPS + warp; grp < n_groups; grp += gridDim.x * HP_SCORE_WARPS) {
-        uint4 h[RU][NB], l[RU][NB];
-        half  d[RU][NB];
-#pragma unroll
+#pragma unroll 1
         for (int rr = 0; rr < RU; ++rr) {
-            const int row = min(grp * RU + rr, n_rows - 1);
-            const char * wr = w + (size_t) row * RB;
+            uint4 h[NB], l[NB];
+            half  d[NB];
+            const int row = grp * RU + rr;
+            const char * wr = w + (size_t) min(row, n_rows - 1) * RB;
 #pragma unroll
             for (int j = 0; j < NB; ++j) {
                 const int g = lane + 32 * j;
                 if (g < NG) {
-                    h[rr][j] = hp_ld(wr + (size_t) g * 16);
-                    l[rr][j] = hp_ld(wr + (size_t) (NG + g) * 16);
-                    d[rr][j] = hp_ldh(wr + NG * 32 + g * 2);
+                    h[j] = hp_ld(wr + (size_t) g * 16);
+                    l[j] = hp_ld(wr + (size_t) (NG + g) * 16);
+                    d[j] = hp_ldh(wr + NG * 32 + g * 2);
                 }
             }
-        }
-#pragma unroll
-        for (int rr = 0; rr < RU; ++rr) {
             float acc[T];
 #pragma unroll
             for (int c = 0; c < T; ++c) {
@@ -365,8 +359,8 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_full(
                 const int g = lane + 32 * j;
                 if (g < NG) {
                     int q[8];
-                    hp_compose(h[rr][j], l[rr][j], q);
-                    const float df = __half2float(d[rr][j]);
+                    hp_compose(h[j], l[j], q);
+                    const float df = __half2float(d[j]);
 #pragma unroll
                     for (int c = 0; c < T; ++c) {
                         const int4 x0 = *reinterpret_cast<const int4 *>(&xi[c][g * 8]);
@@ -383,7 +377,6 @@ static __global__ void __launch_bounds__(HP_SCORE_WARPS * 32) hp_full(
                     }
                 }
             }
-            const int row = grp * RU + rr;
 #pragma unroll
             for (int c = 0; c < T; ++c) {
                 const float v = warp_reduce_sum<32>(acc[c]);
@@ -565,25 +558,21 @@ static __global__ void __launch_bounds__(HP_THREADS) hp_rows(
     const int n_groups = (n + HP_RU - 1) / HP_RU;
     for (int grp = blockIdx.x * (HP_THREADS / 32) + (threadIdx.x >> 5); grp < n_groups;
             grp += gridDim.x * (HP_THREADS / 32)) {
-        int   rr_row[HP_RU];
-        uint4 h[HP_RU][NB], l[HP_RU][NB];
-        half  d[HP_RU][NB];
-#pragma unroll
+#pragma unroll 1
         for (int rr = 0; rr < HP_RU; ++rr) {
-            rr_row[rr] = list[1 + min(grp * HP_RU + rr, n - 1)];
-            const char * wr = wp + (size_t) rr_row[rr] * RB;
+            uint4 h[NB], l[NB];
+            half  d[NB];
+            const int row = list[1 + min(grp * HP_RU + rr, n - 1)];
+            const char * wr = wp + (size_t) row * RB;
 #pragma unroll
             for (int j = 0; j < NB; ++j) {
                 const int g = lane + 32 * j;
                 if (g < NG) {
-                    h[rr][j] = hp_ld(wr + (size_t) g * 16);
-                    l[rr][j] = hp_ld(wr + (size_t) (NG + g) * 16);
-                    d[rr][j] = hp_ldh(wr + NG * 32 + g * 2);
+                    h[j] = hp_ld(wr + (size_t) g * 16);
+                    l[j] = hp_ld(wr + (size_t) (NG + g) * 16);
+                    d[j] = hp_ldh(wr + NG * 32 + g * 2);
                 }
             }
-        }
-#pragma unroll
-        for (int rr = 0; rr < HP_RU; ++rr) {
             float acc[T];
 #pragma unroll
             for (int c = 0; c < T; ++c) {
@@ -594,8 +583,8 @@ static __global__ void __launch_bounds__(HP_THREADS) hp_rows(
                 const int g = lane + 32 * j;
                 if (g < NG) {
                     int q[8];
-                    hp_compose(h[rr][j], l[rr][j], q);
-                    const float df = __half2float(d[rr][j]);
+                    hp_compose(h[j], l[j], q);
+                    const float df = __half2float(d[j]);
 #pragma unroll
                     for (int c = 0; c < T; ++c) {
                         const block_q8_1 * yb = y + (size_t) c * stride_col_y + g;
@@ -613,7 +602,7 @@ static __global__ void __launch_bounds__(HP_THREADS) hp_rows(
                 for (int c = 0; c < T; ++c) {
                     const float v = warp_reduce_sum<32>(acc[c]);
                     if (lane == c) {
-                        out[(size_t) c * stride_col_dst + rr_row[rr]] = v;
+                        out[(size_t) c * stride_col_dst + row] = v;
                     }
                 }
             }
