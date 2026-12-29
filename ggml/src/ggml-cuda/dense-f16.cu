@@ -99,31 +99,33 @@ static __global__ void k_dense_f16_weight_q4(const char * __restrict__ W, const 
         const int64_t row = b / nblk;
         const int kb = (int) (b - row*nblk);
         const char * blk = W + row*nbw + (size_t) kb*(WT == GGML_TYPE_Q4_G ? sizeof(block_q4_g) : sizeof(block_q4_K));
+        // qs holds 4 chunks of 64 values, 32 bytes a chunk: low nibbles of the 32 bytes are values 0..31,
+        // high nibbles are values 32..63. Each thread writes 8 consecutive FP16 values (one u4) from one
+        // 8-byte nibble plane (two uint32 words), shifted down for the high plane.
+        const int chunk = tid >> 3, sq = tid & 7;
         uint32_t w0, w1;
         half2 scale2, bias2;
-        // qs holds 4 chunks of 64 values: 16 low-nibble bytes then 16 high-nibble bytes per chunk. Each thread
-        // writes 8 consecutive FP16 values (one u4) from two uint32 words of a single nibble plane.
         if constexpr (WT == GGML_TYPE_Q4_G) {
             const block_q4_g * q = (const block_q4_g *) blk;
-            const int chunk = tid >> 3, lane8 = tid & 7;
-            const bool low = lane8 < 4, i = low ? lane8 : lane8 - 4;
             scale2 = __floats2half2_rn(q->d, q->d);
             bias2  = __floats2half2_rn(-q->m, -q->m);
-            const uint32_t * plane = (const uint32_t *) (q->qs + chunk*32 + (low ? 0 : 16));
-            w0 = plane[2*i]; w1 = plane[2*i + 1];
+            const uint32_t * p = (const uint32_t *) (q->qs + chunk*32 + 8*(sq & 3));
+            w0 = p[0]; w1 = p[1];
         } else {
             const block_q4_K * q = (const block_q4_K *) blk;
             const half2 dm = q->dm;
             const float dall = __low2float(dm), dmin = __high2float(dm);
-            const int sb = tid >> 2, lane4 = tid & 3;
-            const bool low = lane4 < 2, i = low ? lane4 : lane4 - 2;
+            const int sb = 2*chunk + (sq >> 2);
             uint8_t sc, mn;
             get_scale_min_k4(sb, q->scales, sc, mn);
             const float scale = dall*(float) sc, offset = dmin*(float) mn;
             scale2 = __floats2half2_rn(scale, scale);
             bias2  = __floats2half2_rn(-offset, -offset);
-            const uint32_t * plane = (const uint32_t *) (q->qs + sb*16 + (low ? 0 : 8));
-            w0 = plane[2*i]; w1 = plane[2*i + 1];
+            const uint32_t * p = (const uint32_t *) (q->qs + chunk*32 + 8*(sq & 3));
+            w0 = p[0]; w1 = p[1];
+        }
+        if (sq >= 4) {
+            w0 >>= 4; w1 >>= 4;
         }
         const uint32_t a0 = w0 & 0x0F0F0F0Fu, a1 = w1 & 0x0F0F0F0Fu;
         const uint32_t p0 = __builtin_amdgcn_perm(a0, 0x64646464u, 0x01050004u);
