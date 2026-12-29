@@ -2909,6 +2909,7 @@ void ggml_cuda_f16_image_lost(const ggml_tensor * dst, const ggml_tensor * src1)
 
 bool ggml_cuda_dense_f16_applies(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 size_t ggml_cuda_dense_f16_min_bytes(const ggml_tensor * src0);
+bool ggml_cuda_dense_f16_needs_w16(const ggml_tensor * src0);
 void ggml_cuda_dense_f16(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, char * w16, size_t w16_bytes,
         cudaStream_t stream, const void * x16 = nullptr, const ggml_cuda_dense_f16_res * res = nullptr);
 bool ggml_cuda_dense_f16_image_applies(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
@@ -3186,12 +3187,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             // in the MMQ scratch (or pool memory), in place of MMQ's q8_1 activation and int8 WMMA
             if (ggml_cuda_dense_f16_applies(ggml_cuda_info().devices[ctx.device].cc, src0, src1, dst)) {
                 const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
-                const size_t w16_min = ggml_cuda_dense_f16_min_bytes(src0);
-                const bool   in_scratch = scratch_t && scratch_t->data && ggml_nbytes(scratch_t) >= w16_min &&
+                const bool needs_w16 = ggml_cuda_dense_f16_needs_w16(src0);
+                const size_t w16_min = needs_w16 ? ggml_cuda_dense_f16_min_bytes(src0) : 0;
+                const bool   in_scratch = needs_w16 && scratch_t && scratch_t->data && ggml_nbytes(scratch_t) >= w16_min &&
                     (uintptr_t) scratch_t->data % 16 == 0;
                 ggml_cuda_pool_alloc<char> w16_pool(ctx.pool());
                 const size_t w16_bytes = in_scratch ? ggml_nbytes(scratch_t) : w16_min;
-                char * w16 = in_scratch ? (char *) scratch_t->data : w16_pool.alloc(w16_bytes);
+                char * w16 = needs_w16 ? (in_scratch ? (char *) scratch_t->data : w16_pool.alloc(w16_bytes)) : nullptr;
                 ctx.mmq_scratch_last = nullptr;
                 ggml_cuda_dense_f16(src0, src1, dst, w16, w16_bytes, ctx.stream());
                 return;
@@ -3202,12 +3204,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             // RDNA3, a prompt batch against BF16 weights: the FP16 product (dense-f16.cu), its FP16 weight in the scratch
             if (ggml_cuda_dense_f16_applies(ggml_cuda_info().devices[ctx.device].cc, src0, src1, dst)) {
                 const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
-                const size_t w16_min = ggml_cuda_dense_f16_min_bytes(src0);
-                const bool   in_scratch = scratch_t && scratch_t->data && ggml_nbytes(scratch_t) >= w16_min &&
+                const bool needs_w16 = ggml_cuda_dense_f16_needs_w16(src0);
+                const size_t w16_min = needs_w16 ? ggml_cuda_dense_f16_min_bytes(src0) : 0;
+                const bool   in_scratch = needs_w16 && scratch_t && scratch_t->data && ggml_nbytes(scratch_t) >= w16_min &&
                     (uintptr_t) scratch_t->data % 16 == 0;
                 ggml_cuda_pool_alloc<char> w16_pool(ctx.pool());
-                const size_t w16_bytes = in_scratch ? ggml_nbytes(scratch_t) : (size_t) ne01*ne00*sizeof(half);
-                char * w16 = in_scratch ? (char *) scratch_t->data : w16_pool.alloc(w16_bytes);
+                const size_t w16_bytes = in_scratch ? ggml_nbytes(scratch_t) : (needs_w16 ? (size_t) ne01*ne00*sizeof(half) : 0);
+                char * w16 = needs_w16 ? (in_scratch ? (char *) scratch_t->data : w16_pool.alloc(w16_bytes)) : nullptr;
                 ctx.mmq_scratch_last = nullptr;
                 ggml_cuda_dense_f16(src0, src1, dst, w16, w16_bytes, ctx.stream());
                 return;

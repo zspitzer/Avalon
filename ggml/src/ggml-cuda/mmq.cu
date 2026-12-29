@@ -243,6 +243,7 @@ static mmq_scratch_layout mmq_scratch_get_layout(const ggml_tensor * dst, int cc
     return l;
 }
 
+bool ggml_cuda_dense_f16_needs_w16(const ggml_tensor * src0);
 bool ggml_cuda_moe_f16_applies(int cc, const ggml_tensor * wg, const ggml_tensor * wd);
 size_t ggml_cuda_moe_f16_bytes(int64_t n_tok, int64_t rows, int64_t n_expert, int64_t n_embd, int64_t n_ff);
 int64_t ggml_cuda_moe_f16_h_rows(int64_t n_tok, int64_t rows);
@@ -357,7 +358,7 @@ size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int cc, int64_t key[G
     // projection written at 20 %, the 24.5 MiB of the shared expert's at 13 %). A product of the same key that stays
     // on MMQ asks for the activation's bytes itself, and the group takes the largest.
     // GGML_CUDA_DENSE_F16_SCRATCH_ACT=1: both, as before
-    if (!ids && ggml_cuda_dense_f16_applies(cc, src0, src1, dst)) {
+    if (!ids && ggml_cuda_dense_f16_applies(cc, src0, src1, dst) && ggml_cuda_dense_f16_needs_w16(src0)) {
         static const bool with_act = getenv("GGML_CUDA_DENSE_F16_SCRATCH_ACT") && atoi(getenv("GGML_CUDA_DENSE_F16_SCRATCH_ACT")) != 0;
         const size_t w16 = (size_t) src0->ne[0]*src0->ne[1]*sizeof(half);
         return with_act ? std::max(act, w16) : w16;
