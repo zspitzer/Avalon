@@ -220,6 +220,7 @@ struct common_speculative_impl {
 
     // draft() reads the prompt's tokens (common_speculative_draft_params::prompt): the n-gram drafters only
     virtual bool reads_prompt() const { return false; }
+    virtual int32_t match_length(llama_seq_id /*seq_id*/) const { return 0; }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -1254,6 +1255,199 @@ struct citron_window {
     }
 };
 
+// LLAMA_SPEC_LOOKUP_POLICY=1: choose between a prompt-reading n-gram implementation and the neural drafter by
+// expected tokens per ms, learning the round costs and acceptance on this machine (Strata's DraftPolicy shape).
+struct lookup_policy {
+    static constexpr int kMaxT = 16;
+    static constexpr int kBuckets = 4;
+    static constexpr int kCtxBuckets = 3;
+    static constexpr double REL[8] = { 1.0, 1.20, 1.25, 1.31, 1.52, 1.72, 1.75, 1.69 };
+    static constexpr double kPriorQ[kBuckets] = { 0.75, 0.88, 0.93, 0.96 };
+    static constexpr double kPriorN = 4.0, kCostAlpha = 0.1, kTokAlpha = 0.05, kDecay = 0.97;
+    static constexpr double kStaleRounds = 300.0;
+    static constexpr int kProbes = 3;
+
+    bool enabled = false;
+    int log = 0;
+    double margin = 0.03;
+
+    double cost_[kCtxBuckets][kMaxT + 1] = {};
+    double cost_n_[kCtxBuckets][kMaxT + 1] = {};
+    double last_[kCtxBuckets][kMaxT + 1] = {};
+    double tried_[kCtxBuckets][kMaxT + 1] = {};
+    double ok_[kBuckets] = {}, bad_[kBuckets] = {};
+    double mtp_tok_[kMaxT + 1] = {}, mtp_n_[kMaxT + 1] = {};
+    int bk_ = 0;
+    double rounds_ = 0;
+    int vetoed_ = 0, allowed_ = 0;
+
+    struct pending {
+        bool lookup = false;
+        int t = 1;
+        int match = 0;
+        int64_t t_start_us = 0;
+    };
+    std::vector<pending> pend;
+
+    lookup_policy() {
+        const char * e = getenv("LLAMA_SPEC_LOOKUP_POLICY");
+        enabled = e && atoi(e) != 0;
+        if (enabled) {
+            if (const char * m = getenv("LLAMA_SPEC_LOOKUP_MARGIN")) {
+                margin = atof(m);
+            }
+            if (const char * l = getenv("LLAMA_SPEC_LOOKUP_LOG")) {
+                log = atoi(l);
+            }
+            LOG_INF("lookup_policy: choosing n-gram vs neural by expected tokens/ms (margin %.2f)\n", margin);
+        }
+    }
+
+    void resize(size_t n_seq) { pend.resize(n_seq); }
+
+    static int bucket(int match) { return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3; }
+
+    static double shape(int t) {
+        t = std::min(t, kMaxT);
+        return t < 8 ? REL[t] : REL[7] + 0.1*(t - 7);
+    }
+
+    void set_context(llama_pos pos) {
+        const int nb = pos < 6000 ? 0 : pos < 24000 ? 1 : 2;
+        if (nb == bk_) {
+            return;
+        }
+        bool has = false;
+        for (int t = 1; t <= kMaxT; ++t) {
+            has = has || cost_n_[nb][t] > 0;
+        }
+        if (!has) {
+            for (int d = 1; d < kCtxBuckets && !has; ++d) {
+                for (const int src : { nb - d, nb + d }) {
+                    if (src < 0 || src >= kCtxBuckets || has) {
+                        continue;
+                    }
+                    for (int t = 1; t <= kMaxT; ++t) {
+                        if (cost_n_[src][t] > 0) {
+                            cost_[nb][t] = cost_[src][t];
+                            cost_n_[nb][t] = 1.0;
+                            last_[nb][t] = rounds_;
+                            has = true;
+                        }
+                    }
+                }
+            }
+        }
+        bk_ = nb;
+    }
+
+    double cost_ms(int t) const {
+        t = std::clamp(t, 1, kMaxT);
+        if (cost_n_[bk_][t] > 0) {
+            return cost_[bk_][t];
+        }
+        double num = 0.0, den = 0.0;
+        for (int u = 1; u <= kMaxT; ++u) {
+            if (cost_n_[bk_][u] > 0) {
+                const double w = std::min(cost_n_[bk_][u], 20.0);
+                num += w * cost_[bk_][u] * shape(t) / shape(u);
+                den += w;
+            }
+        }
+        return den > 0 ? num / den : shape(t);
+    }
+
+    double clamp_sample(int t, double ms) const {
+        const double known = cost_ms(t);
+        if (cost_n_[bk_][t] == 0) {
+            for (int u = 1; u <= kMaxT; ++u) {
+                if (cost_n_[bk_][u] > 0) {
+                    return known;
+                }
+            }
+            return ms;
+        }
+        return std::min(ms, 2.0 * known);
+    }
+
+    double lookup_rate(int match) const {
+        const int b = bucket(match);
+        return (ok_[b] + kPriorN * kPriorQ[b]) / (ok_[b] + bad_[b] + kPriorN);
+    }
+
+    double mtp_tokens(int t) const {
+        t = std::clamp(t, 1, kMaxT);
+        return mtp_n_[t] > 0 ? mtp_tok_[t] : 1.0 + 0.7 * (t - 1);
+    }
+
+    bool stale(int t) const { return cost_n_[bk_][t] > 0 && rounds_ - last_[bk_][t] > kStaleRounds; }
+
+    bool choose(int t_lookup, int match, llama_pos pos) {
+        set_context(pos);
+        if (t_lookup <= 0) {
+            return true;
+        }
+        const int t = std::clamp(t_lookup + 1, 2, kMaxT);
+        const double q = lookup_rate(match);
+        const double base = mtp_tokens(t) / cost_ms(t);
+        double e = 1.0, qi = 1.0, best = 0.0;
+        int best_t = 0;
+        for (int k = 1; k <= std::min(t_lookup, kMaxT - 1); ++k) {
+            qi *= q;
+            e += qi;
+            const double r = e / cost_ms(k + 1);
+            if (r > best) {
+                best = r;
+                best_t = k + 1;
+            }
+        }
+        bool ok = best_t > 0 && best > base * (1.0 + margin);
+        if (!ok && best_t < t && q >= 0.85 && (tried_[bk_][t] < kProbes || stale(t))) {
+            ok = true;
+        }
+        if (ok) {
+            allowed_++;
+            tried_[bk_][t] += 1.0;
+            last_[bk_][t] = rounds_;
+        } else {
+            vetoed_++;
+        }
+        if (log == 2) {
+            LOG_INF("lookup_policy: %s t=%d match=%d q %.3f look %.3f tok/ms neural %.3f tok/ms\n",
+                    ok ? "allow" : "veto", t_lookup, match, q, best_t > 0 ? best : 0.0, base);
+        } else if (log == 1 && (allowed_ + vetoed_) % 100 == 0) {
+            LOG_INF("lookup_policy: %d rounds, %d vetoed; q %.3f look %.3f tok/ms neural %.3f tok/ms\n",
+                    allowed_ + vetoed_, vetoed_, q, best_t > 0 ? best : 0.0, base);
+        }
+        return ok;
+    }
+
+    void observe(bool lookup, int t, int accepted, int match, double ms) {
+        t = std::clamp(t, 1, kMaxT);
+        if (ms > 0) {
+            const double s = clamp_sample(t, ms);
+            const double alpha = std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0));
+            cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * s : s;
+            cost_n_[bk_][t] += 1.0;
+            last_[bk_][t] = rounds_;
+        }
+        rounds_ += 1.0;
+        if (lookup) {
+            const int b = bucket(match);
+            ok_[b] = kDecay * ok_[b] + accepted;
+            bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
+        } else {
+            const double got = accepted + 1.0;
+            mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
+            mtp_n_[t] += 1.0;
+        }
+        if (log == 2) {
+            LOG_INF("lookup_policy: observe %s t=%d acc=%d match=%d %.2f ms\n",
+                    lookup ? "lookup" : "neural", t, accepted, match, ms);
+        }
+    }
+};
+
 // LLAMA_DFLASH_PACK: the GPU drafter (ggml-cuda/dflash2.cu), made when the draft model is loaded
 // (common_speculative_init_from_params), before the target's expert cache sizes itself on the free VRAM: the drafter's
 // ~1 GiB is then left out of the cache as the weights are. The DFlash implementation, made later, takes it (g_df2_pre)
@@ -1585,6 +1779,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             result.push_back(drafts[j]);
             nat.stat_p.push_back(probs[j]);
+        }
+        if (citron_on) {
+            result.resize(cw.choose(nat.stat_p));
+            nat.stat_p.resize(result.size());
+            cw.pending0 = result.empty();
         }
         if (result.size() < (size_t) this->params.n_min) {
             result.clear();
@@ -3432,6 +3631,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     };
 
     std::vector<seq_info> sinfos;
+    std::vector<int32_t> match_last;
+
+    int32_t match_length(llama_seq_id seq_id) const override { return match_last[seq_id]; }
 
     common_speculative_impl_ngram_mod(
             const common_params_speculative & params,
@@ -3454,6 +3656,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
 
         sinfos.resize(n_seq);
+        match_last.resize(n_seq, 0);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -3493,6 +3696,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         const auto & prompt = *dparams.prompt;
 
         sinfo.n_draft_last = 0;
+        match_last[seq_id] = 0;
 
         const size_t cur_len = prompt.size();
         if (cur_len < mod.get_n()) {
@@ -3537,7 +3741,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         result.resize(result.size() - n);
 
         // store length of drafted n-gram for later acceptance analysis
+        // store length of drafted n-gram for later acceptance analysis
         sinfo.n_draft_last = result.size();
+        match_last[seq_id] = (int32_t) result.size();
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -3746,6 +3952,7 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+    lookup_policy lookup;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -4342,7 +4549,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .lookup      = */ {},
     });
+    result->lookup.resize(n_seq);
+    return result.release();
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -4511,6 +4721,18 @@ void common_speculative_draft(common_speculative * spec) {
 
             // a new draft has been sampled
             if (dp.drafting && !result.empty()) {
+                if (spec->lookup.enabled && impl->reads_prompt() && !dp.fixed &&
+                    !spec->lookup.choose((int) result.size(), impl->match_length(seq_id), dp.pos0)) {
+                    result.clear();
+                    continue;
+                }
+                if (spec->lookup.enabled && seq_id < (llama_seq_id) spec->lookup.pend.size()) {
+                    auto & p = spec->lookup.pend[seq_id];
+                    p.lookup  = impl->reads_prompt();
+                    p.t       = (int) result.size() + 1;
+                    p.match   = impl->match_length(seq_id);
+                    p.t_start_us = dp.t_start_us;
+                }
                 dp.drafting = false;
 
                 if (dp.n_max > 0) {
@@ -4564,6 +4786,14 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     if (impl == nullptr) {
         GGML_ASSERT(n_accepted == 0);
         return;
+    }
+    if (spec->lookup.enabled && seq_id >= 0 &&
+        (size_t) seq_id < spec->lookup.pend.size() && !spec->dparams[seq_id].fixed) {
+        const auto & p = spec->lookup.pend[seq_id];
+        if (p.t_start_us > 0) {
+            spec->lookup.observe(p.lookup, p.t, n_accepted, p.match,
+                                 (ggml_time_us() - p.t_start_us) / 1000.0);
+        }
     }
 
     {

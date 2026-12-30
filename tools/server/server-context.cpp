@@ -4052,6 +4052,7 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
+                        const int64_t t_spec_start_us = ggml_time_us();
                         // the whole context copied, for the n-gram drafters only (LLAMA_SPEC_PROMPT_COPY=1: always)
                         static const bool copy_all = getenv("LLAMA_SPEC_PROMPT_COPY") && atoi(getenv("LLAMA_SPEC_PROMPT_COPY")) != 0;
                         if (copy_all || common_speculative_reads_prompt(spec.get())) {
@@ -4074,6 +4075,7 @@ private:
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
                         common_speculative_get_draft_params(spec.get(), slot.id).fixed = slot.warm_k >= 0;
+                        common_speculative_get_draft_params(spec.get(), slot.id).t_start_us = t_spec_start_us;
 
                         drafting.push_back(&slot);
                     }

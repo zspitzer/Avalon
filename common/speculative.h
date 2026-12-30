@@ -89,6 +89,7 @@ struct common_speculative_draft_params {
     // the server's warm-up at load: n_max drafts exactly (no length rule, no threshold), and the length rules learn
     // nothing from the step (its graphs are built and captured for the first time)
     bool fixed = false;
+    int64_t t_start_us = 0; // start of the step including the prompt copy, for LLAMA_SPEC_LOOKUP_POLICY
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
